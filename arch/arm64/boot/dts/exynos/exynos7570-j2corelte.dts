@@ -267,7 +267,7 @@
 			samsung,pins = "gpr0-0";
 			samsung,pin-function = <2>;
 			samsung,pin-pud = <0>;
-			samsung,pin-drv = <0>;
+			samsung,pin-drv = <2>;
 		};
 
 		sd0_bus: sd0-bus {
@@ -276,7 +276,7 @@
 				       "gpr1-6", "gpr1-7";
 			samsung,pin-function = <2>;
 			samsung,pin-pud = <3>;
-			samsung,pin-drv = <0>;
+			samsung,pin-drv = <2>;
 		};
 
 	};
@@ -419,6 +419,8 @@
 		non-removable;
 		broken-cd;
 		bus-width = <8>;
+		cap-mmc-highspeed;
+		max-frequency = <52000000>;
 		samsung,dw-mshc-ciu-div = <3>;
 		samsung,dw-mshc-sdr-timing = <0 2>;
 		samsung,dw-mshc-ddr-timing = <2 4>;

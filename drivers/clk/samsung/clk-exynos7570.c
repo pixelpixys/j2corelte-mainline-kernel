@@ -237,6 +237,147 @@ static const struct clk_ops exynos7570_g3d_ops = {
 	.set_rate = g3d_set_rate,
 };
 
+struct exynos7570_mmc_clk {
+	struct clk_hw hw;
+	void __iomem *mif;
+};
+
+/* MMC0 CIU source: SHARED0/2 (mux=0) or SHARED2/2 (mux=1), then 10-bit div. */
+static unsigned long mmc0_ciu_recalc_rate(struct clk_hw *hw,
+					  unsigned long parent_rate)
+{
+	struct exynos7570_mmc_clk *mc = container_of(hw, struct exynos7570_mmc_clk, hw);
+	u32 mux = readl(mc->mif + 0x024c);
+	u32 con0 = (mux & BIT(12)) ? 0x0140 : 0x0100;
+	unsigned long pll = exynos7570_pll14170_rate(mc->mif + con0);
+	u32 ratio = (readl(mc->mif + 0x0448) & GENMASK(9, 0)) + 1;
+
+	if (!pll)
+		return 0;
+	return pll / 2 / ratio;
+}
+
+static void mmc0_ciu_find_best(struct exynos7570_mmc_clk *mc,
+			       unsigned long target, u32 *best_mux,
+			       u32 *best_ratio, unsigned long *best_rate)
+{
+	unsigned long rates[2], best = 0, lowest = ULONG_MAX;
+	u32 bmux = 0, bratio = 1, lmux = 0, lratio = 1;
+	int m;
+	u32 r;
+
+	rates[0] = exynos7570_pll14170_rate(mc->mif + 0x0100) / 2;
+	rates[1] = exynos7570_pll14170_rate(mc->mif + 0x0140) / 2;
+
+	for (m = 0; m < 2; m++) {
+		if (!rates[m])
+			continue;
+		for (r = 1; r <= 1024; r++) {
+			unsigned long val = rates[m] / r;
+
+			if (!val)
+				break;
+			if (val < lowest) {
+				lowest = val;
+				lmux = m;
+				lratio = r;
+			}
+			if (val <= target) {
+				if (val > best) {
+					best = val;
+					bmux = m;
+					bratio = r;
+				}
+				break;
+			}
+		}
+	}
+	if (!best) {
+		best = lowest;
+		bmux = lmux;
+		bratio = lratio;
+	}
+	*best_mux = bmux;
+	*best_ratio = bratio;
+	*best_rate = best;
+}
+
+static long mmc0_ciu_round_rate(struct clk_hw *hw, unsigned long rate,
+				unsigned long *parent_rate)
+{
+	struct exynos7570_mmc_clk *mc = container_of(hw, struct exynos7570_mmc_clk, hw);
+	u32 mux, ratio;
+	unsigned long best;
+
+	mmc0_ciu_find_best(mc, rate, &mux, &ratio, &best);
+	return best;
+}
+
+static void mmc0_ciu_write_div(struct exynos7570_mmc_clk *mc, u32 ratio)
+{
+	u32 val = readl(mc->mif + 0x0448);
+	int timeout;
+
+	writel((val & ~GENMASK(9, 0)) | (ratio - 1), mc->mif + 0x0448);
+	for (timeout = 0; timeout < 10000; timeout++) {
+		if (!(readl(mc->mif + 0x0448) & BIT(25)))
+			break;
+		cpu_relax();
+	}
+}
+
+static int mmc0_ciu_set_rate(struct clk_hw *hw, unsigned long rate,
+			     unsigned long parent_rate)
+{
+	struct exynos7570_mmc_clk *mc = container_of(hw, struct exynos7570_mmc_clk, hw);
+	u32 old_mux, new_mux, ratio, old_ratio, val;
+	unsigned long best;
+	int timeout;
+
+	mmc0_ciu_find_best(mc, rate, &new_mux, &ratio, &best);
+	old_mux = (readl(mc->mif + 0x024c) & BIT(12)) ? 1 : 0;
+	old_ratio = (readl(mc->mif + 0x0448) & GENMASK(9, 0)) + 1;
+
+	/* Keep muxgate and root gate enabled while reprogramming. */
+	val = readl(mc->mif + 0x024c);
+	if (!(val & BIT(21)))
+		writel(val | BIT(21), mc->mif + 0x024c);
+	val = readl(mc->mif + 0x0854);
+	if (!(val & BIT(0)))
+		writel(val | BIT(0), mc->mif + 0x0854);
+
+	/*
+	 * When changing source, lower the rate first (bigger ratio)
+	 * before flipping the mux, then apply the final ratio.
+	 */
+	if (new_mux != old_mux && ratio > old_ratio)
+		mmc0_ciu_write_div(mc, ratio);
+
+	if (new_mux != old_mux) {
+		val = readl(mc->mif + 0x024c);
+		val = (val & ~BIT(12)) | (new_mux << 12);
+		writel(val, mc->mif + 0x024c);
+		for (timeout = 0; timeout < 10000; timeout++) {
+			if (((readl(mc->mif + 0x064c) >> 12) & 0x3) ==
+			    (1U << new_mux))
+				break;
+			cpu_relax();
+		}
+	}
+
+	if (ratio != old_ratio || new_mux != old_mux) {
+		if (!(new_mux != old_mux && ratio > old_ratio))
+			mmc0_ciu_write_div(mc, ratio);
+	}
+	return 0;
+}
+
+static const struct clk_ops exynos7570_mmc_ciu_ops = {
+	.recalc_rate = mmc0_ciu_recalc_rate,
+	.round_rate = mmc0_ciu_round_rate,
+	.set_rate = mmc0_ciu_set_rate,
+};
+
 static struct clk_hw_onecell_data *exynos7570_clk_data;
 
 static void __init exynos7570_cmu_init(struct device_node *np)
@@ -268,7 +409,22 @@ static void __init exynos7570_cmu_init(struct device_node *np)
 		exynos7570_clk_data->hws[i] = osc_hw;
 
 	exynos7570_clk_data->hws[2] = clk_hw_register_fixed_rate(NULL, "usb_phy_60m", NULL, 0, 60000000);
-	exynos7570_clk_data->hws[3] = clk_hw_register_fixed_rate(NULL, "mmc0_ciu", NULL, 0, 698750000);
+	{
+		struct exynos7570_mmc_clk *mc = kzalloc(sizeof(*mc), GFP_KERNEL);
+
+		if (mc) {
+			struct clk_init_data init = {
+				.name = "mmc0_ciu",
+				.ops = &exynos7570_mmc_ciu_ops,
+			};
+			mc->mif = reg_base;
+			mc->hw.init = &init;
+			if (clk_hw_register(NULL, &mc->hw) == 0)
+				exynos7570_clk_data->hws[3] = &mc->hw;
+			else
+				exynos7570_clk_data->hws[3] = clk_hw_register_fixed_rate(NULL, "mmc0_ciu", NULL, 0, 698750000);
+		}
+	}
 	exynos7570_clk_data->hws[6] = clk_hw_register_fixed_rate(NULL, "usb_phy_20m", NULL, 0, 20000000);
 	{
 		void __iomem *cpu_base = ioremap(EXYNOS7570_CPUCL0_BASE, 0x1000);

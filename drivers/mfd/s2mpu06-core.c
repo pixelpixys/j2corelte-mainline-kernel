@@ -20,9 +20,6 @@
  */
 
 #include <linux/module.h>
-#ifndef I2C_CLIENT_SPEEDY
-#define I2C_CLIENT_SPEEDY 0
-#endif
 #include <linux/slab.h>
 #include <linux/i2c.h>
 #include <linux/irq.h>
@@ -419,8 +416,7 @@ static int s2mpu06_i2c_probe(struct i2c_client *i2c)
 	s2mpu06->charger = i2c_new_dummy_device(i2c->adapter, I2C_ADDR_CHG);
 	s2mpu06->fuelgauge = i2c_new_dummy_device(i2c->adapter, I2C_ADDR_FG);
 
-	if (0) {
-		dev_err(s2mpu06->dev, "use_i2c_speedy was true\n");
+	if (pdata->use_i2c_speedy) {
 		s2mpu06->pmic->flags |= I2C_CLIENT_SPEEDY;
 		s2mpu06->rtc->flags |= I2C_CLIENT_SPEEDY;
 		s2mpu06->charger->flags |= I2C_CLIENT_SPEEDY;

@@ -332,12 +332,13 @@ static s32 i2c_smbus_xfer_emulated(struct i2c_adapter *adapter, u16 addr,
 	 */
 	unsigned char msgbuf0[I2C_SMBUS_BLOCK_MAX+3];
 	unsigned char msgbuf1[I2C_SMBUS_BLOCK_MAX+2];
-	int nmsgs = read_write == I2C_SMBUS_READ ? 2 : 1;
+	bool speedy = !!(flags & I2C_CLIENT_SPEEDY);
+	int nmsgs = (read_write == I2C_SMBUS_READ && !speedy) ? 2 : 1;
 	u8 partial_pec = 0;
 	int status;
 	struct i2c_msg msg[2] = {
 		{
-			.addr = addr,
+			.addr = speedy ? command + ((addr & 0xf) << 8) : addr,
 			.flags = flags,
 			.len = 1,
 			.buf = msgbuf0,
@@ -351,7 +352,8 @@ static s32 i2c_smbus_xfer_emulated(struct i2c_adapter *adapter, u16 addr,
 	bool wants_pec = ((flags & I2C_CLIENT_PEC) && size != I2C_SMBUS_QUICK
 			  && size != I2C_SMBUS_I2C_BLOCK_DATA);
 
-	msgbuf0[0] = command;
+	if (!speedy)
+		msgbuf0[0] = command;
 	switch (size) {
 	case I2C_SMBUS_QUICK:
 		msg[0].len = 0;
@@ -368,20 +370,41 @@ static s32 i2c_smbus_xfer_emulated(struct i2c_adapter *adapter, u16 addr,
 		}
 		break;
 	case I2C_SMBUS_BYTE_DATA:
-		if (read_write == I2C_SMBUS_READ)
-			msg[1].len = 1;
-		else {
-			msg[0].len = 2;
-			msgbuf0[1] = data->byte;
+		if (read_write == I2C_SMBUS_READ) {
+			if (speedy) {
+				msg[0].flags = I2C_M_RD | flags;
+				msg[0].len = 1;
+			} else {
+				msg[1].len = 1;
+			}
+		} else {
+			if (speedy) {
+				msg[0].len = 1;
+				msgbuf0[0] = data->byte;
+			} else {
+				msg[0].len = 2;
+				msgbuf0[1] = data->byte;
+			}
 		}
 		break;
 	case I2C_SMBUS_WORD_DATA:
-		if (read_write == I2C_SMBUS_READ)
-			msg[1].len = 2;
-		else {
-			msg[0].len = 3;
-			msgbuf0[1] = data->word & 0xff;
-			msgbuf0[2] = data->word >> 8;
+		if (read_write == I2C_SMBUS_READ) {
+			if (speedy) {
+				msg[0].flags = I2C_M_RD | flags;
+				msg[0].len = 2;
+			} else {
+				msg[1].len = 2;
+			}
+		} else {
+			if (speedy) {
+				msg[0].len = 2;
+				msgbuf0[0] = data->word & 0xff;
+				msgbuf0[1] = data->word >> 8;
+			} else {
+				msg[0].len = 3;
+				msgbuf0[1] = data->word & 0xff;
+				msgbuf0[2] = data->word >> 8;
+			}
 		}
 		break;
 	case I2C_SMBUS_PROC_CALL:
@@ -439,13 +462,23 @@ static s32 i2c_smbus_xfer_emulated(struct i2c_adapter *adapter, u16 addr,
 		}
 
 		if (read_write == I2C_SMBUS_READ) {
-			msg[1].len = data->block[0];
-			i2c_smbus_try_get_dmabuf(&msg[1], 0);
+			if (speedy) {
+				msg[0].flags = I2C_M_RD | flags;
+				msg[0].len = data->block[0];
+			} else {
+				msg[1].len = data->block[0];
+				i2c_smbus_try_get_dmabuf(&msg[1], 0);
+			}
 		} else {
-			msg[0].len = data->block[0] + 1;
+			if (speedy) {
+				msg[0].len = data->block[0];
+				memcpy(msgbuf0, data->block + 1, data->block[0]);
+			} else {
+				msg[0].len = data->block[0] + 1;
 
-			i2c_smbus_try_get_dmabuf(&msg[0], command);
-			memcpy(msg[0].buf + 1, data->block + 1, data->block[0]);
+				i2c_smbus_try_get_dmabuf(&msg[0], command);
+				memcpy(msg[0].buf + 1, data->block + 1, data->block[0]);
+			}
 		}
 		break;
 	default:
@@ -488,14 +521,23 @@ static s32 i2c_smbus_xfer_emulated(struct i2c_adapter *adapter, u16 addr,
 			data->byte = msgbuf0[0];
 			break;
 		case I2C_SMBUS_BYTE_DATA:
-			data->byte = msgbuf1[0];
+			if (speedy)
+				data->byte = msgbuf0[0];
+			else
+				data->byte = msgbuf1[0];
 			break;
 		case I2C_SMBUS_WORD_DATA:
 		case I2C_SMBUS_PROC_CALL:
-			data->word = msgbuf1[0] | (msgbuf1[1] << 8);
+			if (speedy)
+				data->word = msgbuf0[0] | (msgbuf0[1] << 8);
+			else
+				data->word = msgbuf1[0] | (msgbuf1[1] << 8);
 			break;
 		case I2C_SMBUS_I2C_BLOCK_DATA:
-			memcpy(data->block + 1, msg[1].buf, data->block[0]);
+			if (speedy)
+				memcpy(data->block + 1, msgbuf0, data->block[0]);
+			else
+				memcpy(data->block + 1, msg[1].buf, data->block[0]);
 			break;
 		case I2C_SMBUS_BLOCK_DATA:
 		case I2C_SMBUS_BLOCK_PROC_CALL:
@@ -573,7 +615,7 @@ s32 __i2c_smbus_xfer(struct i2c_adapter *adapter, u16 addr,
 	trace_smbus_read(adapter, addr, flags, read_write,
 			 command, protocol);
 
-	flags &= I2C_M_TEN | I2C_CLIENT_PEC | I2C_CLIENT_SCCB;
+	flags &= I2C_M_TEN | I2C_CLIENT_PEC | I2C_CLIENT_SCCB | I2C_CLIENT_SPEEDY;
 
 	xfer_func = adapter->algo->smbus_xfer;
 	if (i2c_in_atomic_xfer_mode()) {

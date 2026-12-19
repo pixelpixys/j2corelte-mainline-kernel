@@ -750,6 +750,10 @@ static int i2c_check_addr_validity(unsigned int addr, unsigned short flags)
 		/* 10-bit address, all values are valid */
 		if (addr > 0x3ff)
 			return -EINVAL;
+	} else if (flags & I2C_CLIENT_SPEEDY) {
+		/* 12-bit address for SPEEDY, all values are valid */
+		if (addr > 0xfff)
+			return -EINVAL;
 	} else {
 		/* 7-bit address, reject the general call address */
 		if (addr == 0x00 || addr > 0x7f)
@@ -2325,12 +2329,29 @@ int i2c_transfer_buffer_flags(const struct i2c_client *client, char *buf,
 			      int count, u16 flags)
 {
 	int ret;
-	struct i2c_msg msg = {
-		.addr = client->addr,
-		.flags = flags | (client->flags & I2C_M_TEN),
-		.len = count,
-		.buf = buf,
-	};
+	struct i2c_msg msg;
+
+	if (client->flags & I2C_CLIENT_SPEEDY) {
+		if (count < 1)
+			return -EINVAL;
+		/*
+		 * The upper 4 bits of the 12-bit SPEEDY slave address are the
+		 * device id, the lower 8 bits are the register offset. Move the
+		 * first byte of the buffer (register) into the address and skip
+		 * it in the payload.
+		 */
+		msg.addr = buf[0] + ((client->addr & 0xf) << 8);
+		msg.flags = flags | I2C_CLIENT_SPEEDY;
+		msg.len = count - 1;
+		msg.buf = buf + 1;
+		ret = i2c_transfer(client->adapter, &msg, 1);
+		return (ret == 1) ? count : ret;
+	}
+
+	msg.addr = client->addr;
+	msg.flags = flags | (client->flags & I2C_M_TEN);
+	msg.len = count;
+	msg.buf = buf;
 
 	ret = i2c_transfer(client->adapter, &msg, 1);
 

@@ -657,7 +657,8 @@ static u32 dw_mci_exynos_get_drto_clks(struct dw_mci *host)
 
 /* Common capabilities of Exynos4/Exynos5 SoC */
 static unsigned long exynos_dwmmc_caps[4] = {
-	MMC_CAP_1_8V_DDR | MMC_CAP_8_BIT_DATA,
+	/* 1.8V DDR disabled for now: test HS52 SDR only on j2core eMMC */
+	MMC_CAP_8_BIT_DATA,
 	0,
 	0,
 	0,
