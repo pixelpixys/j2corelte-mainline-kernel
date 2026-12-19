@@ -1830,8 +1830,21 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 		err = mmc_select_bus_width(card);
 		if (err > 0 && mmc_card_hs(card)) {
 			err = mmc_select_hs_ddr(card);
-			if (err)
-				goto free_card;
+			if (err) {
+				pr_warn("%s: DDR52 switch failed (%d), restoring HS SDR\n",
+					mmc_hostname(host), err);
+				mmc_set_timing(host, MMC_TIMING_MMC_HS);
+				mmc_switch(card, EXT_CSD_CMD_SET_NORMAL,
+					   EXT_CSD_BUS_WIDTH,
+					   EXT_CSD_BUS_WIDTH_8,
+					   card->ext_csd.generic_cmd6_time);
+				err = mmc_switch(card, EXT_CSD_CMD_SET_NORMAL,
+						 EXT_CSD_HS_TIMING,
+						 EXT_CSD_TIMING_HS,
+						 card->ext_csd.generic_cmd6_time);
+				if (err)
+					goto free_card;
+			}
 		}
 	}
 
