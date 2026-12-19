@@ -26,6 +26,10 @@
 #include <linux/usb/typec.h>
 #include <linux/usb/typec_mux.h>
 
+#if IS_ENABLED(CONFIG_SCSC_CLK20MHZ)
+#include <scsc/scsc_mx.h>
+#endif
+
 /* Exynos USB PHY registers */
 #define EXYNOS5_FSEL_9MHZ6		0x0
 #define EXYNOS5_FSEL_10MHZ		0x1
@@ -130,6 +134,11 @@
 #define PHYUTMICLKSEL_UTMI_CLKSEL		BIT(2)
 
 #define EXYNOS5_DRD_PHYRESUME			0x34
+#define PHYRESUME_DIS_LINKGATE_QACT		BIT(13)
+#define PHYRESUME_DIS_ID0_QACT			BIT(12)
+#define PHYRESUME_DIS_VBUSVALID_QACT		BIT(11)
+#define PHYRESUME_DIS_BVALID_QACT		BIT(10)
+#define PHYRESUME_FORCE_QACT			BIT(9)
 
 #define EXYNOS5_DRD_LINKPORT			0x44
 #define LINKPORT_HOST_U3_PORT_DISABLE		BIT(8)
@@ -461,6 +470,13 @@ struct exynos5_usbdrd_phy {
 
 	struct typec_switch_dev *sw;
 	enum typec_orientation orientation;
+
+#if IS_ENABLED(CONFIG_SCSC_CLK20MHZ)
+	bool request_extrefclk;
+	bool extrefclk_requested;
+	bool extrefclk_started;
+	struct completion can_use_extrefclk;
+#endif
 };
 
 static inline
@@ -1137,10 +1153,26 @@ static void exynos7870_usbdrd_utmi_init(struct exynos5_usbdrd_phy *phy_drd)
 {
 	u32 reg;
 
+	/*
+	 * Q-channel workaround (stock samsung_exynos_cal_usb3phy_enable):
+	 * disable all q-act signals from USB, then force QACT.
+	 */
+	reg = readl(phy_drd->reg_phy + EXYNOS5_DRD_PHYRESUME);
+	reg |= PHYRESUME_DIS_ID0_QACT | PHYRESUME_DIS_VBUSVALID_QACT |
+	       PHYRESUME_DIS_BVALID_QACT | PHYRESUME_DIS_LINKGATE_QACT;
+	reg &= ~PHYRESUME_FORCE_QACT;
+	udelay(500);
+	writel(reg, phy_drd->reg_phy + EXYNOS5_DRD_PHYRESUME);
+	udelay(500);
+	reg = readl(phy_drd->reg_phy + EXYNOS5_DRD_PHYRESUME);
+	reg |= PHYRESUME_FORCE_QACT;
+	udelay(500);
+	writel(reg, phy_drd->reg_phy + EXYNOS5_DRD_PHYRESUME);
+
 	reg = readl(phy_drd->reg_phy + EXYNOS5_DRD_PHYCLKRST);
-	/* Use PADREFCLK as ref clock */
+	/* Use CLKCORE as ref clock (20MHz from USBPLL on this SoC) */
 	reg &= ~PHYCLKRST_REFCLKSEL;
-	reg |= FIELD_PREP(PHYCLKRST_REFCLKSEL, PHYCLKRST_REFCLKSEL_EXT_REFCLK);
+	reg |= FIELD_PREP(PHYCLKRST_REFCLKSEL, PHYCLKRST_REFCLKSEL_PAD_REFCLK);
 	/* Select ref clock rate */
 	reg &= ~PHYCLKRST_FSEL_UTMI;
 	reg &= ~PHYCLKRST_FSEL_PIPE;
@@ -1229,6 +1261,16 @@ static int exynos7870_usbdrd_phy_init(struct phy *phy)
 	struct exynos5_usbdrd_phy *phy_drd = to_usbdrd_phy(inst);
 	int ret;
 
+#if IS_ENABLED(CONFIG_SCSC_CLK20MHZ)
+	if (phy_drd->request_extrefclk && !phy_drd->extrefclk_requested) {
+		ret = mx140_clk20mhz_request();
+		if (ret)
+			dev_err(phy_drd->dev, "extrefclk request failed: %d\n", ret);
+		else
+			phy_drd->extrefclk_requested = true;
+	}
+#endif
+
 	ret = clk_bulk_prepare_enable(phy_drd->drv_data->n_clks, phy_drd->clks);
 	if (ret)
 		return ret;
@@ -1273,6 +1315,13 @@ static int exynos7870_usbdrd_phy_exit(struct phy *phy)
 	writel(reg, phy_drd->reg_phy + EXYNOS5_DRD_LINKSYSTEM);
 
 	clk_bulk_disable_unprepare(phy_drd->drv_data->n_clks, phy_drd->clks);
+
+#if IS_ENABLED(CONFIG_SCSC_CLK20MHZ)
+	if (phy_drd->extrefclk_requested) {
+		mx140_clk20mhz_release();
+		phy_drd->extrefclk_requested = false;
+	}
+#endif
 
 	return 0;
 }
@@ -2047,6 +2096,21 @@ static const struct of_device_id exynos5_usbdrd_phy_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, exynos5_usbdrd_phy_of_match);
 
+#if IS_ENABLED(CONFIG_SCSC_CLK20MHZ)
+static void exynos5_usbdrd_extrefclk_state(void *data, enum mx140_clk20mhz_status state)
+{
+	struct exynos5_usbdrd_phy *phy_drd = data;
+
+	if (state != MX140_CLK_STARTED) {
+		dev_warn(phy_drd->dev, "extrefclk not started (state %d)\n", state);
+		return;
+	}
+	dev_info(phy_drd->dev, "extrefclk ready (MX140_CLK_STARTED)\n");
+	phy_drd->extrefclk_started = true;
+	complete(&phy_drd->can_use_extrefclk);
+}
+#endif
+
 static int exynos5_usbdrd_phy_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -2070,6 +2134,7 @@ static int exynos5_usbdrd_phy_probe(struct platform_device *pdev)
 	if (!drv_data)
 		return -EINVAL;
 	phy_drd->drv_data = drv_data;
+
 
 	ret = devm_mutex_init(dev, &phy_drd->phy_mutex);
 	if (ret)
@@ -2136,6 +2201,16 @@ static int exynos5_usbdrd_phy_probe(struct platform_device *pdev)
 	ret = exynos5_usbdrd_setup_notifiers(phy_drd);
 	if (ret)
 		return ret;
+
+#if IS_ENABLED(CONFIG_SCSC_CLK20MHZ)
+	phy_drd->request_extrefclk = of_property_read_bool(node, "request_extrefclk");
+	if (phy_drd->request_extrefclk) {
+		init_completion(&phy_drd->can_use_extrefclk);
+		ret = mx140_clk20mhz_register(exynos5_usbdrd_extrefclk_state, phy_drd);
+		if (ret)
+			dev_warn(dev, "failed to register extrefclk callback: %d\n", ret);
+	}
+#endif
 
 	dev_vdbg(dev, "Creating usbdrd_phy phy\n");
 

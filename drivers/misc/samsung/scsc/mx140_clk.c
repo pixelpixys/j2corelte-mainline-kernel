@@ -342,7 +342,8 @@ static bool is_recovery_image(void)
 	return true;
 }
 
-#define MX140_CLK_TRIES (20)
+/* 600 * 500ms = 5 minutes: /vendor may be mounted long after USB PHY probe */
+#define MX140_CLK_TRIES (600)
 
 static void mx140_clk20mhz_work_func(struct work_struct *work)
 {

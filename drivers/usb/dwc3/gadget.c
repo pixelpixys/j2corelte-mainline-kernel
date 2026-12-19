@@ -18,6 +18,7 @@
 #include <linux/io.h>
 #include <linux/list.h>
 #include <linux/dma-mapping.h>
+#include <linux/sched.h>
 
 #include <linux/usb/ch9.h>
 #include <linux/usb/gadget.h>
@@ -447,6 +448,16 @@ skip_status:
 		reg |= saved_config;
 		dwc3_writel(dwc->regs, DWC3_GUSB2PHYCFG(0), reg);
 	}
+
+	if (ret)
+		dev_err(dwc->dev,
+			"ep %s cmd %u failed: ret=%d status=%d DEPCMD=0x%x DALEPENA=0x%x DCTL=0x%x DSTS=0x%x GUSB2PHYCFG=0x%x\n",
+			dep->name, DWC3_DEPCMD_CMD(cmd), ret, cmd_status,
+			dwc3_readl(dep->regs, DWC3_DEPCMD),
+			dwc3_readl(dwc->regs, DWC3_DALEPENA),
+			dwc3_readl(dwc->regs, DWC3_DCTL),
+			dwc3_readl(dwc->regs, DWC3_DSTS),
+			dwc3_readl(dwc->regs, DWC3_GUSB2PHYCFG(0)));
 
 	return ret;
 }
@@ -2705,7 +2716,11 @@ static int dwc3_gadget_soft_connect(struct dwc3 *dwc)
 		return ret;
 
 	dwc3_event_buffers_setup(dwc);
-	__dwc3_gadget_start(dwc);
+	ret = __dwc3_gadget_start(dwc);
+	if (ret) {
+		dev_err(dwc->dev, "failed to start gadget: %d\n", ret);
+		return ret;
+	}
 	return dwc3_gadget_run_stop(dwc, true);
 }
 
@@ -2716,10 +2731,13 @@ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
 
 	is_on = !!is_on;
 
-	dev_err(dwc->dev, "pullup(%d): DCTL=0x%x DSTS=0x%x GUSB2PHYCFG=0x%x\n",
-		is_on, dwc3_readl(dwc->regs, DWC3_DCTL),
+	dev_err(dwc->dev, "pullup(%d) by %s/%d: DCTL=0x%x DSTS=0x%x GUSB2PHYCFG=0x%x\n",
+		is_on, current->comm, current->pid,
+		dwc3_readl(dwc->regs, DWC3_DCTL),
 		dwc3_readl(dwc->regs, DWC3_DSTS),
 		dwc3_readl(dwc->regs, DWC3_GUSB2PHYCFG(0)));
+	if (!is_on)
+		dump_stack();
 
 	dwc->softconnect = is_on;
 

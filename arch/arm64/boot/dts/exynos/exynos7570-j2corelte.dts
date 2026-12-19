@@ -43,10 +43,10 @@
 			no-map;
 		};
 
-		/* same region the stock kernel uses for log_pstore */
-		ramoops: ramoops@46e00000 {
+		/* moved out of stock log_pstore range, TWRP clears it */
+		ramoops: ramoops@7e000000 {
 			compatible = "ramoops";
-			reg = <0x0 0x46e00000 0x0 0x80000>;
+			reg = <0x0 0x7e000000 0x0 0x80000>;
 			record-size = <0x20000>;
 			console-size = <0x20000>;
 			pmsg-size = <0x20000>;
@@ -216,9 +216,10 @@
 	usbphy: phy@135c0000 {
 		compatible = "samsung,exynos7870-usbdrd-phy";
 		reg = <0x0 0x135c0000 0x0 0x100>;
-		clocks = <&clock 2>, <&clock 1>;
+		clocks = <&clock 2>, <&clock 6>;
 		clock-names = "phy", "ref";
 		samsung,pmu-syscon = <&pmu_system_controller>;
+		request_extrefclk;
 		#phy-cells = <1>;
 	};
 
@@ -227,13 +228,15 @@
 		ranges = <0x0 0x0 0x13600000 0x10000>;
 		#address-cells = <1>;
 		#size-cells = <1>;
-		clocks = <&clock 2>, <&clock 1>, <&clock 1>;
+		clocks = <&clock 2>, <&clock 6>, <&clock 6>;
 		clock-names = "bus_early", "ref", "ctrl";
 		status = "okay";
 
 		usb@0 {
 			compatible = "snps,dwc3";
 			reg = <0x0 0x10000>;
+			clocks = <&clock 6>;
+			clock-names = "ref";
 			interrupts = <GIC_SPI 230 IRQ_TYPE_LEVEL_HIGH>;
 			phy-names = "usb2-phy";
 			phys = <&usbphy 0>;
@@ -415,6 +418,7 @@
 		fifo-depth = <64>;
 		non-removable;
 		broken-cd;
+		bus-width = <8>;
 		samsung,dw-mshc-ciu-div = <3>;
 		samsung,dw-mshc-sdr-timing = <0 2>;
 		samsung,dw-mshc-ddr-timing = <2 4>;

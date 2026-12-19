@@ -109,14 +109,17 @@
 
 /* CMU registers to request PLL for USB Clock */
 #define USBPLL_CON0 0x1000
-#define AP2WIFI_USBPLL_REQ	BIT(0)	/* 1: Request PLL, 0: Release PLL */
+#define AP2WIFI_USBPLL_REQ	BIT(0)	/* 1: Request PLL from WLBT, 0: Release */
+#define WIFI2AP_USBPLL_ACK	BIT(1)	/* WLBT ack, PLL owned/running by WLBT */
 
 #define USBPLL_CON1 0x1004 /* */
-#define AP2WLBT_USBPLL_WPLL_SEL BIT(0)	/* 1: WLBT, 0: AP */
+#define AP2WLBT_USBPLL_WPLL_SEL BIT(0)	/* 1: AP branch, 0: WLBT branch */
 #define AP2WLBT_USBPLL_WPLL_EN  BIT(1)	/* 1: Enable, 0: Disable */
 /* same bit positions as pwrcal (S5E7570-pll.c) */
 #define AP2WLBT_USBPLL_WPLL_AFC_START BIT(2)
 #define AP2WLBT_USBPLL_WPLL_FREF_SEL  BIT(3)	/* 0: 26MHz XTCO, 1: 52MHz */
+#define TCXO_SHARED_STATUS 0x7824	/* PMU_ALIVE */
+#define TCXO_SHARED_STATUS_52M BIT(8)
 
 /***** Interrupts ********
  *

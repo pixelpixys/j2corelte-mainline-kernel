@@ -923,16 +923,18 @@ RESERVEDMEM_OF_DECLARE(wifibt_if, "exynos,wifibt_if", platform_mif_wifibt_if_res
 #endif
 
 /*
- * 0: leave USBPLL alone, 1: AP drives it (default), 2: hand it to WLBT (stock),
- * 3: only EN+SEL like stock's claim(AP) does.
+ * Override knob for controlled tests. Default 0 = stock behaviour based on
+ * the wlbt argument (SEL=0/REQ for WLBT, SEL=1/AP branch for AP).
+ * 1: old force-AP mode (AP drives WPLL even for WLBT), 2: leave untouched,
+ * 3: only SEL=0 without CON0.REQ, 4: old EN+SEL test mode.
  */
-static int usbpll_mode = 1;
+static int usbpll_mode __read_mostly = 0;
 core_param(usbpll_mode, usbpll_mode, int, 0644);
 
 static void __platform_mif_usbpll_claim(struct platform_mif *platform, bool wlbt)
 {
 	s32 ret = 0;
-	u32 con0 = 0, con1 = 0, pre0 = 0, pre1 = 0;
+	u32 con0 = 0, con1 = 0, pre0 = 0, pre1 = 0, tcxo = 0;
 
 	if (!platform->cmu_base) {
 		SCSC_TAG_ERR_DEV(PLAT_MIF, platform->dev, "USBPLL claim not enabled\n");
@@ -945,14 +947,14 @@ static void __platform_mif_usbpll_claim(struct platform_mif *platform, bool wlbt
 			  "USBPLL mode %d, before: CON0=%#x CON1=%#x\n",
 			  usbpll_mode, pre0, pre1);
 
-	if (usbpll_mode == 0)
+	if (usbpll_mode == 2)
 		return;
-	if (usbpll_mode == 2) {
+	if (usbpll_mode == 3) {
 		regmap_update_bits(platform->cmu_base, USBPLL_CON1,
 				   AP2WLBT_USBPLL_WPLL_SEL, 0);
 		goto out;
 	}
-	if (usbpll_mode == 3) {
+	if (usbpll_mode == 4) {
 		regmap_update_bits(platform->cmu_base, USBPLL_CON1,
 				   AP2WLBT_USBPLL_WPLL_EN,
 				   AP2WLBT_USBPLL_WPLL_EN);
@@ -963,47 +965,72 @@ static void __platform_mif_usbpll_claim(struct platform_mif *platform, bool wlbt
 		goto out;
 	}
 
-	/*
-	 * Keep the WPLL on the AP branch (SEL=1) and drive it ourselves: the WLBT
-	 * f/w locks its AUX PLL from this 20MHz clock and never from its own one,
-	 * giving it away (SEL=0) makes the f/w die with panic 0xA0. Stock relied on
-	 * pwrcal to program the AP branch, mainline has no pwrcal.
-	 * shortcut: FREF_SEL is left at 26MHz XTCO, this board has no 52MHz mode.
-	 * SEL goes first: pwrcal only programs the AP branch when SEL==1 already.
-	 */
+	if (usbpll_mode == 0 && wlbt) {
+		/* Stock WLBT ownership: select WLBT branch, request PLL via REQ. */
+		ret = regmap_update_bits(platform->cmu_base, USBPLL_CON1,
+					 AP2WLBT_USBPLL_WPLL_SEL, 0);
+		if (ret < 0)
+			goto error;
+		regmap_read(platform->cmu_base, USBPLL_CON0, &con0);
+		if (!(con0 & WIFI2AP_USBPLL_ACK)) {
+			ret = regmap_update_bits(platform->cmu_base, USBPLL_CON0,
+						 AP2WIFI_USBPLL_REQ,
+						 AP2WIFI_USBPLL_REQ);
+			if (ret < 0)
+				goto error;
+		}
+		goto out;
+	}
+
+	/* AP ownership (stock claim(false) or forced AP mode): SEL=1, AP drives WPLL. */
 	ret = regmap_update_bits(platform->cmu_base, USBPLL_CON1,
-				 AP2WLBT_USBPLL_WPLL_SEL, AP2WLBT_USBPLL_WPLL_SEL);
+				 AP2WLBT_USBPLL_WPLL_SEL,
+				 AP2WLBT_USBPLL_WPLL_SEL);
 	if (ret < 0)
 		goto error;
-	ret = regmap_update_bits(platform->cmu_base, USBPLL_CON1,
-				 AP2WLBT_USBPLL_WPLL_FREF_SEL, 0);
+	regmap_read(platform->cmu_base, USBPLL_CON1, &con1);
+	if (!(con1 & AP2WLBT_USBPLL_WPLL_EN)) {
+		if (platform->pmureg) {
+			regmap_read(platform->pmureg, TCXO_SHARED_STATUS, &tcxo);
+		} else {
+			tcxo = 0;
+		}
+		ret = regmap_update_bits(platform->cmu_base, USBPLL_CON1,
+					 AP2WLBT_USBPLL_WPLL_FREF_SEL,
+					 tcxo & TCXO_SHARED_STATUS_52M ?
+					 AP2WLBT_USBPLL_WPLL_FREF_SEL : 0);
+		if (ret < 0)
+			goto error;
+		ret = regmap_update_bits(platform->cmu_base, USBPLL_CON1,
+					 AP2WLBT_USBPLL_WPLL_EN,
+					 AP2WLBT_USBPLL_WPLL_EN);
+		if (ret < 0)
+			goto error;
+		udelay(platform->usbpll_delay);
+		ret = regmap_update_bits(platform->cmu_base, USBPLL_CON1,
+					 AP2WLBT_USBPLL_WPLL_AFC_START,
+					 AP2WLBT_USBPLL_WPLL_AFC_START);
+		if (ret < 0)
+			goto error;
+		udelay(60);
+	}
+	/* Release the WLBT request only after the AP branch is running. */
+	ret = regmap_update_bits(platform->cmu_base, USBPLL_CON0,
+				 AP2WIFI_USBPLL_REQ, 0);
 	if (ret < 0)
 		goto error;
-	ret = regmap_update_bits(platform->cmu_base, USBPLL_CON1,
-				 AP2WLBT_USBPLL_WPLL_EN, AP2WLBT_USBPLL_WPLL_EN);
-	if (ret < 0)
-		goto error;
-	/* 20us power settle, then start AFC and give it 60us to lock */
-	udelay(platform->usbpll_delay);
-	ret = regmap_update_bits(platform->cmu_base, USBPLL_CON1,
-				 AP2WLBT_USBPLL_WPLL_AFC_START,
-				 AP2WLBT_USBPLL_WPLL_AFC_START);
-	if (ret < 0)
-		goto error;
-	udelay(60);
 
 out:
 	regmap_read(platform->cmu_base, USBPLL_CON0, &con0);
 	regmap_read(platform->cmu_base, USBPLL_CON1, &con1);
 	SCSC_TAG_INFO_DEV(PLAT_MIF, platform->dev,
-			  "USBPLL on AP for %s: CON0=%#x CON1=%#x\n",
-			  wlbt ? "WLBT" : "AP", con0, con1);
+			  "USBPLL mode %d on %s: CON0=%#x CON1=%#x TCXO=%#x\n",
+			  usbpll_mode, wlbt ? "WLBT" : "AP", con0, con1, tcxo);
 	return;
 
 error:
-	SCSC_TAG_ERR_DEV(PLAT_MIF, platform->dev, "Failed to update USBPLL_CON1 (%s)\n",
+	SCSC_TAG_ERR_DEV(PLAT_MIF, platform->dev, "Failed to update USBPLL regs (%s)\n",
 			 wlbt ? "WLBT" : "AP");
-
 }
 
 struct scsc_mif_abs *platform_mif_create(struct platform_device *pdev)

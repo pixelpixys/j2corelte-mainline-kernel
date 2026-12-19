@@ -7,6 +7,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/slab.h>
+#include <linux/delay.h>
 #include "clk.h"
 
 #define EXYNOS7570_NR_CLKS	600
@@ -268,6 +269,7 @@ static void __init exynos7570_cmu_init(struct device_node *np)
 
 	exynos7570_clk_data->hws[2] = clk_hw_register_fixed_rate(NULL, "usb_phy_60m", NULL, 0, 60000000);
 	exynos7570_clk_data->hws[3] = clk_hw_register_fixed_rate(NULL, "mmc0_ciu", NULL, 0, 698750000);
+	exynos7570_clk_data->hws[6] = clk_hw_register_fixed_rate(NULL, "usb_phy_20m", NULL, 0, 20000000);
 	{
 		void __iomem *cpu_base = ioremap(EXYNOS7570_CPUCL0_BASE, 0x1000);
 		struct exynos7570_cpu_pll *pll = kzalloc(sizeof(*pll), GFP_KERNEL);
@@ -309,11 +311,46 @@ static void __init exynos7570_cmu_init(struct device_node *np)
 	of_clk_add_hw_provider(np, of_clk_hw_onecell_get, exynos7570_clk_data);
 	writel(readl(reg_base + 0x024C) | BIT(21), reg_base + 0x024C);
 	writel(readl(reg_base + 0x0854) | BIT(0), reg_base + 0x0854);
+	/* USB20DRD refclk: MIF mux source 1, div 10 (20MHz), gate on */
+	writel((readl(reg_base + 0x0254) | BIT(12) | BIT(21)) & ~BIT(27),
+	       reg_base + 0x0254);
+	writel((readl(reg_base + 0x0450) & ~GENMASK(3, 0)) | 9, reg_base + 0x0450);
+	writel(readl(reg_base + 0x085C) | BIT(0), reg_base + 0x085C);
 	{
 		void __iomem *fsys = ioremap(0x13730000, 0x2000);
 		if (fsys) {
-			writel(readl(fsys + 0x1000) | BIT(31), fsys + 0x1000);
-			writel(readl(fsys + 0x0230) | BIT(12), fsys + 0x0230);
+			/*
+			 * Drive WPLL_USB from the AP branch before the PHY selects
+			 * CLKCORE. Stock does this via pwrcal when the PHY enables
+			 * the usb_pll clock; without it CLKCORE has no 20MHz and
+			 * the PHY never enumerates.
+			 */
+			{
+				u32 con1 = readl(fsys + 0x1004);
+				u32 tcxo = 0;
+				void __iomem *pmu = ioremap(0x11c80000, 0x9000);
+
+				if (pmu) {
+					tcxo = readl(pmu + 0x7824);
+					iounmap(pmu);
+				}
+				con1 |= BIT(0);		/* SEL=1: AP branch */
+				if (tcxo & BIT(8))
+					con1 |= BIT(3);	/* 52MHz FREF */
+				else
+					con1 &= ~BIT(3);	/* 26MHz FREF */
+				con1 |= BIT(1);		/* WPLL_EN */
+				writel(con1, fsys + 0x1004);
+				udelay(20);
+				con1 |= BIT(2);		/* AFC_START */
+				writel(con1, fsys + 0x1004);
+				udelay(60);
+				/* Release the WLBT request while AP owns WPLL. */
+				writel(readl(fsys + 0x1000) & ~BIT(0), fsys + 0x1000);
+			}
+			/* USBPLL_CON0 is status/request (REQ/ACK), not a control reg. */
+			/* PHY clock user mux: source 1 (60MHz), clear low-power source 0 */
+			writel((readl(fsys + 0x0230) | BIT(12)) & ~BIT(27), fsys + 0x0230);
 			writel(readl(fsys + 0x0804) | 0x01ffffff, fsys + 0x0804);
 			writel(readl(fsys + 0x0814) | BIT(0), fsys + 0x0814);
 			writel(readl(fsys + 0x0828) | BIT(0), fsys + 0x0828);
