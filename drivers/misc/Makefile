@@ -75,3 +75,6 @@ obj-y				+= keba/
 obj-$(CONFIG_SCSC_CORE)		+= samsung/scsc/
 obj-$(CONFIG_SCSC_BT)		+= samsung/scsc_bt/
 obj-$(CONFIG_ASHMEM)		+= ashmem.o
+
+obj-$(CONFIG_MCU_IPC)		+= mcu_ipc/
+obj-$(CONFIG_SEC_SIPC_MODEM_IF)	+= modem_v1/

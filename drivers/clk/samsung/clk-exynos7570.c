@@ -22,16 +22,19 @@ static const struct {
 	unsigned long rate;
 	u8 m, p, s;
 } cpucl0_pms[] = {
-	{  390000000UL, 180, 3, 2 },
+	/* Enabled CPUCL0 levels from ECT PLL block (table_ver 6). */
+	{  344500000UL, 159, 3, 2 },
+	{  448500000UL, 207, 3, 2 },
 	{  546000000UL, 126, 3, 1 },
-	{  754000000UL, 174, 3, 1 },
-	{  910000000UL, 105, 3, 0 },
-	{ 1092000000UL, 126, 3, 0 },
-	{ 1248000000UL, 144, 3, 0 },
+	{  676000000UL, 156, 3, 1 },
+	{  756600000UL, 291, 5, 1 },
+	{  828750000UL, 255, 4, 1 },
+	{  962000000UL, 222, 3, 1 },
+	{ 1040000000UL, 120, 3, 0 },
+	{ 1144000000UL, 132, 3, 0 },
+	{ 1274000000UL, 147, 3, 0 },
 	{ 1378000000UL, 159, 3, 0 },
 	{ 1430000000UL, 165, 3, 0 },
-	{ 1482000000UL, 171, 3, 0 },
-	{ 1534000000UL, 177, 3, 0 },
 };
 
 static unsigned long cpucl0_recalc_rate(struct clk_hw *hw, unsigned long parent_rate)
@@ -63,9 +66,9 @@ static int cpucl0_set_rate(struct clk_hw *hw, unsigned long rate,
 			   unsigned long parent_rate)
 {
 	struct exynos7570_cpu_pll *pll = container_of(hw, struct exynos7570_cpu_pll, hw);
-	u32 con0, mux;
+	u32 con0, old_con0, old_lock, mux;
 	int i, tries;
-	u8 m = 159, p = 3, s = 0;
+	u8 m, p, s;
 
 	for (i = 0; i < ARRAY_SIZE(cpucl0_pms); i++) {
 		if (cpucl0_pms[i].rate >= rate) {
@@ -75,18 +78,30 @@ static int cpucl0_set_rate(struct clk_hw *hw, unsigned long rate,
 			break;
 		}
 	}
+	if (i == ARRAY_SIZE(cpucl0_pms)) {
+		pr_err("cpucl0: unsupported rate %lu\n", rate);
+		return -EINVAL;
+	}
+
+	mux = readl(pll->base + 0x200);
+	old_con0 = readl(pll->base + 0x100);
+	old_lock = readl(pll->base + 0x000);
 
 	/* Bypass to OSCCLK (mux bit 12 = 0) while relocking PLL */
-	mux = readl(pll->base + 0x200);
 	writel(mux & ~BIT(12), pll->base + 0x200);
 	for (tries = 0; tries < 10000; tries++) {
-		if (!(readl(pll->base + 0x600) & BIT(16)))
+		if (((readl(pll->base + 0x600) >> 12) & 0x3) == 1)
 			break;
 		cpu_relax();
 	}
+	if (tries == 10000) {
+		pr_err("cpucl0: bypass switch timeout\n");
+		writel(mux, pll->base + 0x200);
+		return -ETIMEDOUT;
+	}
 
-	writel(p * 150, pll->base + 0x000);
-	con0 = readl(pll->base + 0x100);
+	writel((u32)p * 150, pll->base + 0x000);
+	con0 = old_con0;
 	con0 &= ~((0x3ff << 16) | (0x3f << 8) | 0x7 | BIT(26));
 	con0 |= (m << 16) | (p << 8) | s | BIT(5) | BIT(31);
 	writel(con0, pll->base + 0x100);
@@ -96,12 +111,42 @@ static int cpucl0_set_rate(struct clk_hw *hw, unsigned long rate,
 			break;
 		cpu_relax();
 	}
+	if (tries == 100000) {
+		pr_err("cpucl0: PLL lock timeout for %lu (m=%u p=%u s=%u)\n",
+		       rate, m, p, s);
+		/* Restore the previous configuration and stay on its clock. */
+		writel(old_lock, pll->base + 0x000);
+		writel(old_con0, pll->base + 0x100);
+		if (old_con0 & BIT(31)) {
+			for (tries = 0; tries < 100000; tries++) {
+				if (readl(pll->base + 0x100) & BIT(29))
+					break;
+				cpu_relax();
+			}
+			if (tries == 100000) {
+				pr_err("cpucl0: old PLL did not relock, staying on OSCCLK\n");
+				writel(mux & ~BIT(12), pll->base + 0x200);
+				return -ETIMEDOUT;
+			}
+		}
+		writel(mux | BIT(12), pll->base + 0x200);
+		for (tries = 0; tries < 10000; tries++) {
+			if (((readl(pll->base + 0x600) >> 12) & 0x3) == 2)
+				break;
+			cpu_relax();
+		}
+		return -ETIMEDOUT;
+	}
 
 	writel(mux | BIT(12), pll->base + 0x200);
 	for (tries = 0; tries < 10000; tries++) {
-		if (!(readl(pll->base + 0x600) & BIT(16)))
+		if (((readl(pll->base + 0x600) >> 12) & 0x3) == 2)
 			break;
 		cpu_relax();
+	}
+	if (tries == 10000) {
+		pr_warn("cpucl0: mux switch timeout\n");
+		return -ETIMEDOUT;
 	}
 	return 0;
 }
@@ -158,7 +203,8 @@ static void g3d_find_best(struct exynos7570_g3d_clk *g3d, unsigned long target,
 {
 	unsigned long pll[3];
 	unsigned long best_diff = ULONG_MAX;
-	u32 m, dc, db;
+	unsigned long lowest = ULONG_MAX;
+	u32 m, dc, db, low_mux = 0, low_dc = 0, low_db = 0;
 
 	for (m = 0; m < 3; m++)
 		pll[m] = exynos7570_pll14170_rate(g3d->mif + 0x0100 + m * 0x20);
@@ -168,6 +214,12 @@ static void g3d_find_best(struct exynos7570_g3d_clk *g3d, unsigned long target,
 	*best_div_bus = 0;
 	*best_rate = 26000000UL;
 
+	/*
+	 * Pick the highest rate not exceeding the OPP target so the actual
+	 * clock never exceeds the frequency the ECT voltage point covers.
+	 * Remember the lowest realizable rate as a fallback when the target is
+	 * below every candidate.
+	 */
 	for (m = 0; m < 3; m++) {
 		if (!pll[m])
 			continue;
@@ -178,7 +230,15 @@ static void g3d_find_best(struct exynos7570_g3d_clk *g3d, unsigned long target,
 
 				if (r > 1100000000UL)
 					continue;
-				diff = r > target ? r - target : target - r;
+				if (r < lowest) {
+					lowest = r;
+					low_mux = m;
+					low_dc = dc;
+					low_db = db;
+				}
+				if (r > target)
+					continue;
+				diff = target - r;
 				if (diff < best_diff) {
 					best_diff = diff;
 					*best_mux = m;
@@ -188,6 +248,13 @@ static void g3d_find_best(struct exynos7570_g3d_clk *g3d, unsigned long target,
 				}
 			}
 		}
+	}
+
+	if (best_diff == ULONG_MAX && lowest != ULONG_MAX) {
+		*best_mux = low_mux;
+		*best_div_cmu = low_dc;
+		*best_div_bus = low_db;
+		*best_rate = lowest;
 	}
 }
 

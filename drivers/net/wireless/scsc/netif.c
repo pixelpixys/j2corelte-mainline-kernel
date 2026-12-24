@@ -142,30 +142,46 @@ static int slsi_net_open(struct net_device *dev)
 		return err;
 	}
 
-	if (!sdev->netdev_up_count) {
-		slsi_get_hw_mac_address(sdev, sdev->hw_addr);
+	if (!sdev->hw_mac_initialized) {
+		u8 base_addr[ETH_ALEN];
+
+		slsi_get_hw_mac_address(sdev, base_addr);
+		sdev->hw_mac_initialized = true;
+
+		/*
+		 * Userspace may have assigned an address before the first
+		 * open; keep it and derive the remaining VIF addresses from
+		 * it.  The MAC from wlan/mac.txt is only the power-on default.
+		 */
+		if (is_zero_ether_addr(sdev->netdev_addresses[SLSI_NET_INDEX_WLAN])) {
+			SLSI_ETHER_COPY(sdev->netdev_addresses[SLSI_NET_INDEX_WLAN], base_addr);
+			SLSI_ETHER_COPY(sdev->hw_addr, base_addr);
+		} else {
+			SLSI_ETHER_COPY(sdev->hw_addr, sdev->netdev_addresses[SLSI_NET_INDEX_WLAN]);
+		}
+
+		if (is_zero_ether_addr(sdev->netdev_addresses[SLSI_NET_INDEX_P2P])) {
+			SLSI_ETHER_COPY(sdev->netdev_addresses[SLSI_NET_INDEX_P2P], sdev->hw_addr);
+			sdev->netdev_addresses[SLSI_NET_INDEX_P2P][0] |= 0x02; /* Set the local bit */
+		}
+
+		if (is_zero_ether_addr(sdev->netdev_addresses[SLSI_NET_INDEX_P2PX_SWLAN])) {
+			SLSI_ETHER_COPY(sdev->netdev_addresses[SLSI_NET_INDEX_P2PX_SWLAN], sdev->hw_addr);
+			sdev->netdev_addresses[SLSI_NET_INDEX_P2PX_SWLAN][0] |= 0x02; /* Set the local bit */
+			sdev->netdev_addresses[SLSI_NET_INDEX_P2PX_SWLAN][4] ^= 0x80; /* EXOR 5th byte with 0x80 */
+		}
+
 		SLSI_DBG1(sdev, SLSI_INIT_DEINIT, "Configure MAC address to [%pM]\n", sdev->hw_addr);
-
-		/* Assign Addresses */
-		SLSI_ETHER_COPY(sdev->netdev_addresses[SLSI_NET_INDEX_WLAN], sdev->hw_addr);
-
-		SLSI_ETHER_COPY(sdev->netdev_addresses[SLSI_NET_INDEX_P2P],  sdev->hw_addr);
-		sdev->netdev_addresses[SLSI_NET_INDEX_P2P][0] |= 0x02; /* Set the local bit */
-
-		SLSI_ETHER_COPY(sdev->netdev_addresses[SLSI_NET_INDEX_P2PX_SWLAN], sdev->hw_addr);
-		sdev->netdev_addresses[SLSI_NET_INDEX_P2PX_SWLAN][0] |= 0x02; /* Set the local bit */
-		sdev->netdev_addresses[SLSI_NET_INDEX_P2PX_SWLAN][4] ^= 0x80; /* EXOR 5th byte with 0x80 */
-
 		sdev->initial_scan = true;
 	}
 
 #ifdef CONFIG_SCSC_WLAN_WIFI_SHARING
 	if (SLSI_IS_INTERFACE_WIFI_SHARING_AP(ndev_vif))
-		SLSI_ETHER_COPY(dev->dev_addr, sdev->netdev_addresses[SLSI_NET_INDEX_P2P]);
+		eth_hw_addr_set(dev, sdev->netdev_addresses[SLSI_NET_INDEX_P2P]);
 	else
-		SLSI_ETHER_COPY(dev->dev_addr, sdev->netdev_addresses[ndev_vif->ifnum]);
+		eth_hw_addr_set(dev, sdev->netdev_addresses[ndev_vif->ifnum]);
 #else
-	SLSI_ETHER_COPY(dev->dev_addr, sdev->netdev_addresses[ndev_vif->ifnum]);
+	eth_hw_addr_set(dev, sdev->netdev_addresses[ndev_vif->ifnum]);
 #endif
 
 	SLSI_MUTEX_LOCK(ndev_vif->vif_mutex);
@@ -224,12 +240,39 @@ static int slsi_net_stop(struct net_device *dev)
 	slsi_stop_net_dev(sdev, dev);
 
 #ifndef SLSI_TEST_DEV
-	memset(dev->dev_addr, 0, ETH_ALEN);
+	{
+		static const u8 zero_addr[ETH_ALEN] = { 0 };
+
+		eth_hw_addr_set(dev, zero_addr);
+	}
 #endif
 
 	sdev->allow_switch_40_mhz = true;
 	sdev->allow_switch_80_mhz = true;
 	slsi_wakeunlock(&sdev->wlan_wl);
+	return 0;
+}
+
+static int slsi_net_set_mac_address(struct net_device *dev, void *p)
+{
+	struct sockaddr *addr = p;
+	struct netdev_vif *ndev_vif = netdev_priv(dev);
+	struct slsi_dev *sdev = ndev_vif->sdev;
+
+	if (!is_valid_ether_addr(addr->sa_data))
+		return -EADDRNOTAVAIL;
+
+	SLSI_NET_DBG1(dev, SLSI_NETDEV, "MAC %pM -> %pM\n",
+		      dev->dev_addr, addr->sa_data);
+
+	eth_hw_addr_set(dev, addr->sa_data);
+	if (ndev_vif->ifnum >= 1 &&
+	    ndev_vif->ifnum <= CONFIG_SCSC_WLAN_MAX_INTERFACES)
+		SLSI_ETHER_COPY(sdev->netdev_addresses[ndev_vif->ifnum],
+				addr->sa_data);
+	if (ndev_vif->ifnum == SLSI_NET_INDEX_WLAN)
+		SLSI_ETHER_COPY(sdev->hw_addr, addr->sa_data);
+
 	return 0;
 }
 
@@ -1000,6 +1043,7 @@ static const struct net_device_ops slsi_netdev_ops = {
 	.ndo_open         = slsi_net_open,
 	.ndo_stop         = slsi_net_stop,
 	.ndo_start_xmit   = slsi_net_hw_xmit,
+	.ndo_set_mac_address = slsi_net_set_mac_address,
 	.ndo_do_ioctl     = slsi_net_ioctl,
 	.ndo_get_stats    = slsi_net_get_stats,
 	.ndo_select_queue = slsi_net_select_queue,
@@ -1135,11 +1179,11 @@ static int slsi_netif_add_locked(struct slsi_dev *sdev, const char *name, int if
 
 #ifdef CONFIG_SCSC_WLAN_WIFI_SHARING
 	if (strcmp(name, "swlan0") == 0)
-		SLSI_ETHER_COPY(dev->dev_addr, sdev->netdev_addresses[SLSI_NET_INDEX_P2P]);
+		eth_hw_addr_set(dev, sdev->netdev_addresses[SLSI_NET_INDEX_P2P]);
 	else
-		SLSI_ETHER_COPY(dev->dev_addr, sdev->netdev_addresses[ifnum]);
+		eth_hw_addr_set(dev, sdev->netdev_addresses[ifnum]);
 #else
-	SLSI_ETHER_COPY(dev->dev_addr, sdev->netdev_addresses[ifnum]);
+	eth_hw_addr_set(dev, sdev->netdev_addresses[ifnum]);
 #endif
 	SLSI_DBG1(sdev, SLSI_NETDEV, "Add:%pM\n", dev->dev_addr);
 	rcu_assign_pointer(sdev->netdev[ifnum], dev);

@@ -218,6 +218,10 @@ static int of_s2mpu06_dt(struct device *dev,
 		return -EINVAL;
 
 	pdata->irq_gpio = of_get_named_gpio(np, "s2mpu06,irq-gpio", 0);
+	if (pdata->irq_gpio < 0) {
+		dev_err(dev, "failed to get irq gpio: %d\n", pdata->irq_gpio);
+		return pdata->irq_gpio;
+	}
 
 	status = of_get_property(np, "s2mpu06,wakeup", &strlen);
 	if (status == NULL)
@@ -239,7 +243,7 @@ static int of_s2mpu06_dt(struct device *dev,
 	if (of_get_property(np, "i2c-speedy-address", NULL))
 		pdata->use_i2c_speedy = true;
 
-	pr_info("%s: irq-gpio: %u \n", __func__, pdata->irq_gpio);
+	dev_dbg(dev, "irq-gpio: %d\n", pdata->irq_gpio);
 
 	ret = of_property_read_u32(np, "cache_data", &val);
 	if (ret)
@@ -455,7 +459,15 @@ static int s2mpu06_i2c_probe(struct i2c_client *i2c)
 err_mfd:
 	mfd_remove_devices(s2mpu06->dev);
 err_irq_init:
-	i2c_unregister_device(s2mpu06->i2c);
+	s2mpu06_irq_exit(s2mpu06);
+	if (!IS_ERR_OR_NULL(s2mpu06->fuelgauge))
+		i2c_unregister_device(s2mpu06->fuelgauge);
+	if (!IS_ERR_OR_NULL(s2mpu06->charger))
+		i2c_unregister_device(s2mpu06->charger);
+	if (!IS_ERR_OR_NULL(s2mpu06->rtc))
+		i2c_unregister_device(s2mpu06->rtc);
+	if (!IS_ERR_OR_NULL(s2mpu06->pmic))
+		i2c_unregister_device(s2mpu06->pmic);
 err_w_lock:
 	mutex_destroy(&s2mpu06->i2c_lock);
 err:
@@ -468,10 +480,16 @@ static void s2mpu06_i2c_remove(struct i2c_client *i2c)
 	struct s2mpu06_dev *s2mpu06 = i2c_get_clientdata(i2c);
 
 	mfd_remove_devices(s2mpu06->dev);
-	i2c_unregister_device(s2mpu06->i2c);
+	s2mpu06_irq_exit(s2mpu06);
+	if (!IS_ERR_OR_NULL(s2mpu06->fuelgauge))
+		i2c_unregister_device(s2mpu06->fuelgauge);
+	if (!IS_ERR_OR_NULL(s2mpu06->charger))
+		i2c_unregister_device(s2mpu06->charger);
+	if (!IS_ERR_OR_NULL(s2mpu06->rtc))
+		i2c_unregister_device(s2mpu06->rtc);
+	if (!IS_ERR_OR_NULL(s2mpu06->pmic))
+		i2c_unregister_device(s2mpu06->pmic);
 	kfree(s2mpu06);
-
-	return;
 }
 
 static const struct i2c_device_id s2mpu06_i2c_id[] = {
@@ -490,30 +508,22 @@ static struct of_device_id s2mpu06_i2c_dt_ids[] = {
 #if defined(CONFIG_PM)
 static int s2mpu06_suspend(struct device *dev)
 {
-	struct i2c_client *i2c = container_of(dev, struct i2c_client, dev);
+	struct i2c_client *i2c = to_i2c_client(dev);
 	struct s2mpu06_dev *s2mpu06 = i2c_get_clientdata(i2c);
 
-	if (device_may_wakeup(dev))
+	if (s2mpu06->irq > 0 && device_may_wakeup(dev))
 		enable_irq_wake(s2mpu06->irq);
-
-	disable_irq(s2mpu06->irq);
 
 	return 0;
 }
 
 static int s2mpu06_resume(struct device *dev)
 {
-	struct i2c_client *i2c = container_of(dev, struct i2c_client, dev);
+	struct i2c_client *i2c = to_i2c_client(dev);
 	struct s2mpu06_dev *s2mpu06 = i2c_get_clientdata(i2c);
 
-#if !defined(CONFIG_SAMSUNG_PRODUCT_SHIP)
-	pr_info("%s:%s\n", MFD_DEV_NAME, __func__);
-#endif /* CONFIG_SAMSUNG_PRODUCT_SHIP */
-
-	if (device_may_wakeup(dev))
+	if (s2mpu06->irq > 0 && device_may_wakeup(dev))
 		disable_irq_wake(s2mpu06->irq);
-
-	enable_irq(s2mpu06->irq);
 
 	return 0;
 }

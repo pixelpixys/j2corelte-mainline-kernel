@@ -20,7 +20,9 @@
 #define STK3310_REG_STATE			0x00
 #define STK3310_REG_PSCTRL			0x01
 #define STK3310_REG_ALSCTRL			0x02
+#define STK3310_REG_LEDCTRL			0x03
 #define STK3310_REG_INT				0x04
+#define STK3310_REG_WAIT			0x05
 #define STK3310_REG_THDH_PS			0x06
 #define STK3310_REG_THDL_PS			0x08
 #define STK3310_REG_FLAG			0x10
@@ -28,12 +30,22 @@
 #define STK3310_REG_PS_DATA_LSB			0x12
 #define STK3310_REG_ALS_DATA_MSB		0x13
 #define STK3310_REG_ALS_DATA_LSB		0x14
+#define STK3310_REG_PS_OFFSET_MSB		0x15
 #define STK3310_REG_ID				0x3E
 #define STK3310_MAX_REG				0x80
 
 #define STK3310_STATE_EN_PS			BIT(0)
 #define STK3310_STATE_EN_ALS			BIT(1)
+#define STK3013_STATE_EN_WAIT			BIT(2)
 #define STK3310_STATE_STANDBY			0x00
+
+/* STK3013 register defaults taken from the Samsung stock driver/DT. */
+#define STK3013_PSCTRL_VAL			0x71
+#define STK3013_LEDCTRL_VAL			0xBF
+#define STK3013_WAIT_VAL			0x03
+#define STK3013_PS_THD_H_VAL			15
+#define STK3013_PS_THD_L_VAL			8
+#define STK3013_PS_OFFSET_VAL			3
 
 #define STK3013_CHIP_ID_VAL			0x31
 #define STK3310_CHIP_ID_VAL			0x13
@@ -119,6 +131,7 @@ struct stk3310_data {
 	struct mutex lock;
 	bool als_enabled;
 	bool ps_enabled;
+	bool is_stk3013;
 	uint32_t ps_near_level;
 	u64 timestamp;
 	struct regmap *regmap;
@@ -484,6 +497,41 @@ static int stk3310_set_state(struct stk3310_data *data, u8 state)
 	return ret;
 }
 
+static int stk3013_init_regs(struct stk3310_data *data)
+{
+	__be16 buf;
+	int ret;
+
+	ret = regmap_write(data->regmap, STK3310_REG_PSCTRL,
+			   STK3013_PSCTRL_VAL);
+	if (ret < 0)
+		return ret;
+
+	ret = regmap_write(data->regmap, STK3310_REG_LEDCTRL,
+			   STK3013_LEDCTRL_VAL);
+	if (ret < 0)
+		return ret;
+
+	ret = regmap_write(data->regmap, STK3310_REG_WAIT,
+			   STK3013_WAIT_VAL);
+	if (ret < 0)
+		return ret;
+
+	buf = cpu_to_be16(STK3013_PS_THD_H_VAL);
+	ret = regmap_bulk_write(data->regmap, STK3310_REG_THDH_PS, &buf, 2);
+	if (ret < 0)
+		return ret;
+
+	buf = cpu_to_be16(STK3013_PS_THD_L_VAL);
+	ret = regmap_bulk_write(data->regmap, STK3310_REG_THDL_PS, &buf, 2);
+	if (ret < 0)
+		return ret;
+
+	buf = cpu_to_be16(STK3013_PS_OFFSET_VAL);
+	return regmap_bulk_write(data->regmap, STK3310_REG_PS_OFFSET_MSB,
+				 &buf, 2);
+}
+
 static int stk3310_init(struct iio_dev *indio_dev)
 {
 	int ret;
@@ -500,7 +548,19 @@ static int stk3310_init(struct iio_dev *indio_dev)
 	if (ret < 0)
 		dev_info(&client->dev, "new unknown chip id: 0x%x\n", chipid);
 
+	data->is_stk3013 = (chipid == STK3013_CHIP_ID_VAL);
+	if (data->is_stk3013) {
+		ret = stk3013_init_regs(data);
+		if (ret < 0) {
+			dev_err(&client->dev,
+				"failed to configure STK3013 registers\n");
+			return ret;
+		}
+	}
+
 	state = STK3310_STATE_EN_ALS | STK3310_STATE_EN_PS;
+	if (data->is_stk3013)
+		state |= STK3013_STATE_EN_WAIT;
 	ret = stk3310_set_state(data, state);
 	if (ret < 0) {
 		dev_err(&client->dev, "failed to enable sensor");
@@ -694,6 +754,8 @@ static int stk3310_resume(struct device *dev)
 		state |= STK3310_STATE_EN_PS;
 	if (data->als_enabled)
 		state |= STK3310_STATE_EN_ALS;
+	if (data->is_stk3013)
+		state |= STK3013_STATE_EN_WAIT;
 
 	return stk3310_set_state(data, state);
 }

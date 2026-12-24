@@ -636,6 +636,8 @@ config ASHMEM
 	  MemoryIntArray), so it is restored here.
 
 source "drivers/misc/keba/Kconfig"
+source "drivers/misc/mcu_ipc/Kconfig"
+source "drivers/misc/modem_v1/Kconfig"
 source "drivers/misc/samsung/scsc/Kconfig"
 source "drivers/misc/samsung/scsc_bt/Kconfig"
 endmenu

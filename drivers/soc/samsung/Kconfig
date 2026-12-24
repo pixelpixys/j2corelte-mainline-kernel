@@ -37,6 +37,21 @@ config EXYNOS_USI
 	  This driver allows one to configure USI for desired protocol, which
 	  is usually done in USI node in Device Tree.
 
+config SOC_EXYNOS7570
+	bool "Samsung Exynos7570 SoC support"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	default ARM64 && ARCH_EXYNOS
+	help
+	  Enables Exynos7570-specific support used by the Samsung modem
+	  interface driver (shared memory layout, PMU and clock tables).
+
+config EXYNOS_PMU_CP
+	bool "Exynos CP PMU/SMC power control"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	help
+	  CP (modem processor) power-up/reset control via the Exynos PMU
+	  and Samsung secure monitor calls.
+
 config EXYNOS_PMU
 	bool "Exynos PMU controller driver" if COMPILE_TEST
 	depends on ARCH_EXYNOS || ((ARM || ARM64) && COMPILE_TEST)

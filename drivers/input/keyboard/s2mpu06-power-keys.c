@@ -1,28 +1,37 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Power key driver for Samsung S2MPU06 PMIC (polled via Speedy i2c_transfer).
+ * Power key driver for Samsung S2MPU06 PMIC.
+ *
+ * Uses the PMIC nested interrupt controller (PWRONR = press, PWRONF = release)
+ * with a polled fallback if the IRQ line is not available.
  */
 
 #include <linux/device.h>
 #include <linux/errno.h>
 #include <linux/i2c.h>
 #include <linux/input.h>
+#include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/mfd/samsung/s2mpu06.h>
 #include <linux/mfd/samsung/s2mpu06-private.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/pm_wakeup.h>
 
 #define S2MPU06_INT1_PWRONF	BIT(0)
 #define S2MPU06_INT1_PWRONR	BIT(1)
 
 struct s2mpu06_power_keys {
+	struct device *dev;
 	struct s2mpu06_dev *iodev;
 	struct input_dev *input;
 	u32 polls;
 	u8 last_int1;
 	u8 last_st1;
 	bool initialized;
+	bool use_irq;
+	int irq_pwronr;
+	int irq_pwronf;
 };
 
 static int s2mpu06_speedy_read8(struct i2c_client *i2c, u8 reg, u8 *val)
@@ -88,12 +97,33 @@ static void s2mpu06_power_keys_poll(struct input_dev *input)
 	if (int1)
 		pk->last_int1 = int1;
 
-	if (int1 & S2MPU06_INT1_PWRONF) {
+	if (int1 & S2MPU06_INT1_PWRONR) {
 		input_report_key(input, KEY_POWER, 1);
 		input_sync(input);
+	}
+	if (int1 & S2MPU06_INT1_PWRONF) {
 		input_report_key(input, KEY_POWER, 0);
 		input_sync(input);
 	}
+}
+
+static irqreturn_t s2mpu06_power_keys_press(int irq, void *dev_id)
+{
+	struct s2mpu06_power_keys *pk = dev_id;
+
+	input_report_key(pk->input, KEY_POWER, 1);
+	input_sync(pk->input);
+	pm_wakeup_event(pk->dev, 500);
+	return IRQ_HANDLED;
+}
+
+static irqreturn_t s2mpu06_power_keys_release(int irq, void *dev_id)
+{
+	struct s2mpu06_power_keys *pk = dev_id;
+
+	input_report_key(pk->input, KEY_POWER, 0);
+	input_sync(pk->input);
+	return IRQ_HANDLED;
 }
 
 static int s2mpu06_power_keys_probe(struct platform_device *pdev)
@@ -102,6 +132,7 @@ static int s2mpu06_power_keys_probe(struct platform_device *pdev)
 	struct s2mpu06_power_keys *pk;
 	struct input_dev *input;
 	u8 int1m = 0xff;
+	u8 int1 = 0;
 	int ret;
 
 	if (!iodev || !iodev->pmic)
@@ -111,17 +142,13 @@ static int s2mpu06_power_keys_probe(struct platform_device *pdev)
 	if (!pk)
 		return -ENOMEM;
 
+	pk->dev = &pdev->dev;
 	pk->iodev = iodev;
+	pk->irq_pwronr = -1;
+	pk->irq_pwronf = -1;
 
 	/* Clear any stale latched INT1 before unmasking */
-	s2mpu06_speedy_read8(iodev->pmic, S2MPU06_PMIC_REG_INT1, &int1m);
-
-	/* Unmask PWRONF and PWRONR in INT1M */
-	int1m = 0xff;
-	if (s2mpu06_speedy_read8(iodev->pmic, S2MPU06_PMIC_REG_INT1M, &int1m) == 0) {
-		int1m &= ~(S2MPU06_INT1_PWRONF | S2MPU06_INT1_PWRONR);
-		s2mpu06_speedy_write8(iodev->pmic, S2MPU06_PMIC_REG_INT1M, int1m);
-	}
+	s2mpu06_speedy_read8(iodev->pmic, S2MPU06_PMIC_REG_INT1, &int1);
 
 	input = devm_input_allocate_device(&pdev->dev);
 	if (!input)
@@ -134,18 +161,71 @@ static int s2mpu06_power_keys_probe(struct platform_device *pdev)
 
 	input_set_capability(input, EV_KEY, KEY_POWER);
 	input_set_drvdata(input, pk);
+	pk->input = input;
 
-	ret = input_setup_polling(input, s2mpu06_power_keys_poll);
-	if (ret)
-		return ret;
+	/*
+	 * Prefer the nested PMIC IRQ controller.  The parent (gpa0-5) IRQ is
+	 * the wakeup source; these child IRQs are enabled after input device
+	 * registration and their unmask updates INT1M through the irq chip.
+	 */
+	if (iodev->irq_base > 0 && iodev->irq > 0) {
+		int irq_r = iodev->irq_base + S2MPU06_PMIC_IRQ_PWRONR_INT1;
+		int irq_f = iodev->irq_base + S2MPU06_PMIC_IRQ_PWRONF_INT1;
 
-	input_set_poll_interval(input, 50);
+		ret = devm_request_threaded_irq(&pdev->dev, irq_r, NULL,
+				s2mpu06_power_keys_press,
+				IRQF_ONESHOT | IRQF_NO_AUTOEN,
+				"s2mpu06-pwronr", pk);
+		if (!ret) {
+			ret = devm_request_threaded_irq(&pdev->dev, irq_f, NULL,
+					s2mpu06_power_keys_release,
+					IRQF_ONESHOT | IRQF_NO_AUTOEN,
+					"s2mpu06-pwronf", pk);
+			if (ret) {
+				dev_warn(&pdev->dev,
+					 "failed to request PWRONF IRQ (%d), polling\n",
+					 ret);
+				devm_free_irq(&pdev->dev, irq_r, pk);
+			}
+		} else {
+			dev_warn(&pdev->dev,
+				 "failed to request PWRONR IRQ (%d), polling\n",
+				 ret);
+		}
+
+		if (!ret) {
+			pk->use_irq = true;
+			pk->irq_pwronr = irq_r;
+			pk->irq_pwronf = irq_f;
+		}
+	}
+
+	if (!pk->use_irq) {
+		/* Fallback: unmask PWRONF/PWRONR directly and poll */
+		if (s2mpu06_speedy_read8(iodev->pmic,
+				S2MPU06_PMIC_REG_INT1M, &int1m) == 0) {
+			int1m &= ~(S2MPU06_INT1_PWRONF | S2MPU06_INT1_PWRONR);
+			s2mpu06_speedy_write8(iodev->pmic,
+					S2MPU06_PMIC_REG_INT1M, int1m);
+		}
+
+		ret = input_setup_polling(input, s2mpu06_power_keys_poll);
+		if (ret)
+			return ret;
+
+		input_set_poll_interval(input, 50);
+	}
 
 	ret = input_register_device(input);
 	if (ret)
 		return ret;
 
-	pk->input = input;
+	if (pk->use_irq) {
+		enable_irq(pk->irq_pwronr);
+		enable_irq(pk->irq_pwronf);
+		device_init_wakeup(&pdev->dev, true);
+	}
+
 	platform_set_drvdata(pdev, pk);
 	device_create_file(&pdev->dev, &dev_attr_regs);
 	return 0;

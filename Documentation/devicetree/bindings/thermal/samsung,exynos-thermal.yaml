@@ -27,6 +27,7 @@ properties:
       - samsung,exynos5420-tmu-ext-triminfo
       - samsung,exynos5433-tmu
       - samsung,exynos7-tmu
+      - samsung,exynos7570-tmu
 
   clocks:
     minItems: 1
@@ -44,6 +45,7 @@ properties:
        - most of SoC: 4
        - samsung,exynos5433-tmu: 8
        - samsung,exynos7-tmu: 8
+       - samsung,exynos7570-tmu: 8
     maxItems: 1
 
   reg:
@@ -66,6 +68,12 @@ properties:
 
   vtmu-supply:
     description: The regulator node supplying voltage to TMU.
+
+  samsung,default-ptat-cont:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      Default PTAT compensation value used on Exynos7570 when the PTAT field
+      in TRIMINFO is zero. Defaults to 1.
 
 required:
   - compatible
@@ -118,6 +126,23 @@ allOf:
             - const: tmu_sclk
         reg:
           minItems: 1
+          maxItems: 1
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: samsung,exynos7570-tmu
+    then:
+      properties:
+        clocks:
+          items:
+            - description:
+                Operational clock for TMU channel.
+        clock-names:
+          items:
+            - const: tmu_apbif
+        reg:
           maxItems: 1
 
   - if:

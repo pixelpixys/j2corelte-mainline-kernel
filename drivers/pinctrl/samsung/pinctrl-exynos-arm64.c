@@ -58,6 +58,24 @@ static const struct samsung_pin_bank_type exynos850_bank_type_alive = {
 	.reg_offset = { 0x00, 0x04, 0x08, 0x0c, },
 };
 
+/*
+ * Bank type for Exynos7570 non-alive banks. Bit fields:
+ * CON: 4, DAT: 1, PUD: 2, DRV: 3, CONPDN: 2, PUDPDN: 2
+ */
+static const struct samsung_pin_bank_type exynos7570_bank_type_off = {
+	.fld_width = { 4, 1, 2, 3, 2, 2, },
+	.reg_offset = { 0x00, 0x04, 0x08, 0x0c, 0x10, 0x14, },
+};
+
+/*
+ * Bank type for Exynos7570 alive banks. Bit fields:
+ * CON: 4, DAT: 1, PUD: 2, DRV: 3
+ */
+static const struct samsung_pin_bank_type exynos7570_bank_type_alive = {
+	.fld_width = { 4, 1, 2, 3, },
+	.reg_offset = { 0x00, 0x04, 0x08, 0x0c, },
+};
+
 /* Pad retention control code for accessing PMU regmap */
 static atomic_t exynos_shared_retention_refcnt;
 
@@ -619,27 +637,29 @@ const struct samsung_pinctrl_of_match_data exynos850_of_data __initconst = {
 };
 
 static const struct samsung_pin_bank_data exynos7570_pin_banks0[] __initconst = {
-	EXYNOS850_PIN_BANK_EINTG(8, 0x000, "gpc0", 0x00),
-	EXYNOS850_PIN_BANK_EINTG(8, 0x020, "gpc1", 0x04),
+	EXYNOS7570_PIN_BANK_EINTG(8, 0x000, "gpc0", 0x00),
+	EXYNOS7570_PIN_BANK_EINTG(8, 0x020, "gpc1", 0x04),
+	EXYNOS7570_PIN_BANK_EINTG(4, 0x040, "gpc4", 0x08),
 };
 
 static const struct samsung_pin_bank_data exynos7570_pin_banks4[] __initconst = {
-	EXYNOS850_PIN_BANK_EINTG(8, 0x000, "gpc2", 0x00),
+	EXYNOS7570_PIN_BANK_EINTG(8, 0x000, "gpc2", 0x00),
 };
 
 static const struct samsung_pin_bank_data exynos7570_pin_banks1[] __initconst = {
-	EXYNOS850_PIN_BANK_EINTG(8, 0x000, "gpr0", 0x00),
-	EXYNOS850_PIN_BANK_EINTG(8, 0x020, "gpr1", 0x04),
+	EXYNOS7570_PIN_BANK_EINTG(8, 0x000, "gpr0", 0x00),
+	EXYNOS7570_PIN_BANK_EINTG(8, 0x020, "gpr1", 0x04),
 };
 
 static const struct samsung_pin_bank_data exynos7570_pin_banks2[] __initconst = {
-	EXYNOS850_PIN_BANK_EINTG(8, 0x000, "gpc3", 0x00),
+	EXYNOS7570_PIN_BANK_EINTG(8, 0x000, "gpc3", 0x00),
 };
 
-/* ALIVE block, only the banks used for the volume keys. */
+/* ALIVE block: volume keys and the PMIC wakeup interrupt line. */
 static const struct samsung_pin_bank_data exynos7570_pin_banks3[] __initconst = {
-	EXYNOS850_PIN_BANK_EINTN(8, 0x040, "gpa0"),
-	EXYNOS850_PIN_BANK_EINTN(8, 0x080, "gpa2"),
+	EXYNOS7570_PIN_BANK_EINTW(8, 0x040, "gpa0", 0x00),
+	EXYNOS7570_PIN_BANK_EINTW(8, 0x060, "gpa1", 0x04),
+	EXYNOS7570_PIN_BANK_EINTW(8, 0x080, "gpa2", 0x08),
 };
 
 static const struct samsung_pin_ctrl exynos7570_pin_ctrl[] __initconst = {
@@ -657,6 +677,7 @@ static const struct samsung_pin_ctrl exynos7570_pin_ctrl[] __initconst = {
 	}, {
 		.pin_banks	= exynos7570_pin_banks3,
 		.nr_banks	= ARRAY_SIZE(exynos7570_pin_banks3),
+		.eint_wkup_init	= exynos_eint_wkup_init,
 	}, {
 		.pin_banks	= exynos7570_pin_banks4,
 		.nr_banks	= ARRAY_SIZE(exynos7570_pin_banks4),

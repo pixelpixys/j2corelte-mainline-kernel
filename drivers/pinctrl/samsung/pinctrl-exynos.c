@@ -685,6 +685,43 @@ __init int exynos_eint_wkup_init(struct samsung_pinctrl_drv_data *d)
 	if (!wkup_np)
 		return -ENODEV;
 
+	/*
+	 * Mask all wakeup EINT lines and clear stale pending bits before
+	 * installing and enabling the chained GIC handlers.  The bootloader can
+	 * leave an active level-low wakeup line (e.g. the S2MPU06 PMIC IRQ)
+	 * unmasked, which would otherwise storm the GIC as soon as the chained
+	 * handler is started.  Requesting the parent IRQ later acks the pending
+	 * bit and unmasks only the line that is actually in use.
+	 */
+	bank = d->pin_banks;
+	for (i = 0; i < d->nr_banks; ++i, ++bank) {
+		unsigned long reg_mask, reg_pend;
+		u32 bits;
+
+		if (bank->eint_type != EINT_TYPE_WKUP)
+			continue;
+
+		if (bank->eint_mask_offset)
+			reg_mask = bank->pctl_offset + bank->eint_mask_offset;
+		else
+			reg_mask = irq_chip->eint_mask + bank->eint_offset;
+
+		if (bank->eint_pend_offset)
+			reg_pend = bank->pctl_offset + bank->eint_pend_offset;
+		else
+			reg_pend = irq_chip->eint_pend + bank->eint_offset;
+
+		if (clk_enable(d->pclk)) {
+			dev_err(dev, "unable to enable clock for masking EINT\n");
+			return -EIO;
+		}
+
+		bits = GENMASK(bank->nr_pins - 1, 0);
+		writel(0xffffffff, bank->eint_base + reg_mask);
+		writel(bits, bank->eint_base + reg_pend);
+		clk_disable(d->pclk);
+	}
+
 	bank = d->pin_banks;
 	for (i = 0; i < d->nr_banks; ++i, ++bank) {
 		if (bank->eint_type != EINT_TYPE_WKUP)

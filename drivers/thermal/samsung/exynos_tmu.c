@@ -11,7 +11,9 @@
  *  Amit Daniel Kachhap <amit.kachhap@linaro.org>
  */
 
+#include <linux/bits.h>
 #include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
@@ -26,7 +28,9 @@
 
 /* Exynos generic registers */
 #define EXYNOS_TMU_REG_TRIMINFO		0x0
+#define EXYNOS_TMU_REG_TRIMINFO1	0x4
 #define EXYNOS_TMU_REG_CONTROL		0x20
+#define EXYNOS_TMU_REG_CONTROL1		0x24
 #define EXYNOS_TMU_REG_STATUS		0x28
 #define EXYNOS_TMU_REG_CURRENT_TEMP	0x40
 #define EXYNOS_TMU_REG_INTEN		0x70
@@ -116,6 +120,39 @@
 #define EXYNOS7_EMUL_DATA_SHIFT			7
 #define EXYNOS7_EMUL_DATA_MASK			0x1ff
 
+/* Exynos7570 (TEM1455X) specific registers */
+#define EXYNOS7570_THD_TEMP_RISE6_7		0x50
+#define EXYNOS7570_THD_TEMP_RISE4_5		0x54
+#define EXYNOS7570_THD_TEMP_RISE2_3		0x58
+#define EXYNOS7570_THD_TEMP_RISE0_1		0x5c
+#define EXYNOS7570_THD_TEMP_FALL6_7		0x60
+#define EXYNOS7570_THD_TEMP_FALL4_5		0x64
+#define EXYNOS7570_THD_TEMP_FALL2_3		0x68
+#define EXYNOS7570_THD_TEMP_FALL0_1		0x6c
+#define EXYNOS7570_TMU_REG_INTEN		0x110
+#define EXYNOS7570_TMU_REG_INTPEND		0x118
+#define EXYNOS7570_TMU_REG_INTCLEAR		0x118
+#define EXYNOS7570_TMU_REG_EMUL_CON		0x160
+#define EXYNOS7570_EMUL_TIME			1
+#define EXYNOS7570_EMUL_DATA_SHIFT		7
+#define EXYNOS7570_EMUL_DATA_MASK		0x1ff
+#define EXYNOS7570_TMU_TEMP_MASK		0x1ff
+#define EXYNOS7570_TRIMINFO_85_SHIFT		9
+#define EXYNOS7570_TRIMINFO_CALIB_SEL_SHIFT	23
+#define EXYNOS7570_TRIMINFO_CALIB_SEL_MASK	BIT(23)
+#define EXYNOS7570_TRIMINFO_PTAT_SHIFT		18
+#define EXYNOS7570_TRIMINFO_PTAT_MASK		0x7
+#define EXYNOS7570_TRIMINFO1_BUF_SHIFT		18
+#define EXYNOS7570_TRIMINFO1_BUF_MASK		0xf
+#define EXYNOS7570_CONTROL1_PTAT_CON_SHIFT	20
+#define EXYNOS7570_CONTROL1_PTAT_CON_MASK	0x7
+#define EXYNOS7570_CONTROL1_BUF_CONT_SHIFT	12
+#define EXYNOS7570_CONTROL1_BUF_CONT_MASK	0xf
+#define EXYNOS7570_CONTROL1_LPI0_SHIFT		10
+#define EXYNOS7570_TMU_MUX_MASK			GENMASK(22, 20)
+#define EXYNOS7570_MAX_TEMP			125
+#define EXYNOS7570_MIN_TEMP			10
+
 #define EXYNOS_FIRST_POINT_TRIM			25
 #define EXYNOS_SECOND_POINT_TRIM		85
 
@@ -133,6 +170,7 @@ enum soc_type {
 	SOC_ARCH_EXYNOS5420_TRIMINFO,
 	SOC_ARCH_EXYNOS5433,
 	SOC_ARCH_EXYNOS7,
+	SOC_ARCH_EXYNOS7570,
 };
 
 /**
@@ -157,6 +195,8 @@ enum soc_type {
  * @reference_voltage: reference voltage of amplifier
  *	in the positive-TC generator block
  *	0 < reference_voltage <= 31
+ * @default_ptat_cont: PTAT compensation value used when the TRIMINFO
+ *	PTAT field is zero (Exynos7570/TEM1455X)
  * @tzd: pointer to thermal_zone_device structure
  * @enabled: current status of TMU device
  * @tmu_set_low_temp: SoC specific method to set trip (falling threshold)
@@ -184,6 +224,7 @@ struct exynos_tmu_data {
 	u16 temp_error1, temp_error2;
 	u8 gain;
 	u8 reference_voltage;
+	u32 default_ptat_cont;
 	struct thermal_zone_device *tzd;
 	bool enabled;
 
@@ -199,16 +240,50 @@ struct exynos_tmu_data {
 	void (*tmu_clear_irqs)(struct exynos_tmu_data *data);
 };
 
+static u32 exynos7570_get_ptat_cont(struct exynos_tmu_data *data)
+{
+	u32 ptat_cont;
+
+	ptat_cont = readl(data->base + EXYNOS_TMU_REG_TRIMINFO);
+	ptat_cont = (ptat_cont >> EXYNOS7570_TRIMINFO_PTAT_SHIFT) &
+		    EXYNOS7570_TRIMINFO_PTAT_MASK;
+	if (!ptat_cont)
+		ptat_cont = data->default_ptat_cont;
+
+	return ptat_cont;
+}
+
 /*
  * TMU treats temperature as a mapped temperature code.
  * The temperature is converted differently depending on the calibration type.
  */
 static int temp_to_code(struct exynos_tmu_data *data, u8 temp)
 {
-	if (data->cal_type == TYPE_ONE_POINT_TRIMMING)
-		return temp + data->temp_error1 - EXYNOS_FIRST_POINT_TRIM;
+	int t = temp;
 
-	return (temp - EXYNOS_FIRST_POINT_TRIM) *
+	if (data->soc == SOC_ARCH_EXYNOS7570) {
+		if (t > EXYNOS7570_MAX_TEMP)
+			t = EXYNOS7570_MAX_TEMP;
+		else if (t < EXYNOS7570_MIN_TEMP)
+			t = EXYNOS7570_MIN_TEMP;
+	}
+
+	if (data->cal_type == TYPE_ONE_POINT_TRIMMING) {
+		/*
+		 * TEM1455X: if ptat_cont is 0, divide the temperature by 12.5%
+		 * to compensate. Integer arithmetic loses a little precision.
+		 */
+		if (data->soc == SOC_ARCH_EXYNOS7570 &&
+		    !exynos7570_get_ptat_cont(data))
+			t -= t / 8;
+
+		return t + data->temp_error1 - EXYNOS_FIRST_POINT_TRIM;
+	}
+
+	if (data->temp_error2 == data->temp_error1)
+		return t + data->temp_error1 - EXYNOS_FIRST_POINT_TRIM;
+
+	return (t - EXYNOS_FIRST_POINT_TRIM) *
 		(data->temp_error2 - data->temp_error1) /
 		(EXYNOS_SECOND_POINT_TRIM - EXYNOS_FIRST_POINT_TRIM) +
 		data->temp_error1;
@@ -220,34 +295,69 @@ static int temp_to_code(struct exynos_tmu_data *data, u8 temp)
  */
 static int code_to_temp(struct exynos_tmu_data *data, u16 temp_code)
 {
-	if (data->cal_type == TYPE_ONE_POINT_TRIMMING)
-		return temp_code - data->temp_error1 + EXYNOS_FIRST_POINT_TRIM;
+	int temp;
 
-	return (temp_code - data->temp_error1) *
-		(EXYNOS_SECOND_POINT_TRIM - EXYNOS_FIRST_POINT_TRIM) /
-		(data->temp_error2 - data->temp_error1) +
-		EXYNOS_FIRST_POINT_TRIM;
+	if (data->cal_type == TYPE_ONE_POINT_TRIMMING) {
+		temp = temp_code - data->temp_error1 + EXYNOS_FIRST_POINT_TRIM;
+
+		/*
+		 * TEM1455X: if ptat_cont is 0, increase the temperature by
+		 * 12.5% to compensate.
+		 */
+		if (data->soc == SOC_ARCH_EXYNOS7570 &&
+		    !exynos7570_get_ptat_cont(data))
+			temp += temp / 8;
+	} else if (data->temp_error2 != data->temp_error1) {
+		temp = (temp_code - data->temp_error1) *
+			(EXYNOS_SECOND_POINT_TRIM - EXYNOS_FIRST_POINT_TRIM) /
+			(data->temp_error2 - data->temp_error1) +
+			EXYNOS_FIRST_POINT_TRIM;
+	} else {
+		temp = temp_code - data->temp_error1 + EXYNOS_FIRST_POINT_TRIM;
+	}
+
+	if (data->soc == SOC_ARCH_EXYNOS7570) {
+		if (temp > EXYNOS7570_MAX_TEMP)
+			temp = EXYNOS7570_MAX_TEMP;
+		else if (temp < EXYNOS7570_MIN_TEMP)
+			temp = EXYNOS7570_MIN_TEMP;
+	}
+
+	return temp;
+}
+
+static u16 exynos_tmu_temp_mask(struct exynos_tmu_data *data)
+{
+	if (data->soc == SOC_ARCH_EXYNOS7)
+		return EXYNOS7_TMU_TEMP_MASK;
+	if (data->soc == SOC_ARCH_EXYNOS7570)
+		return EXYNOS7570_TMU_TEMP_MASK;
+
+	return EXYNOS_TMU_TEMP_MASK;
 }
 
 static void sanitize_temp_error(struct exynos_tmu_data *data, u32 trim_info)
 {
-	u16 tmu_temp_mask =
-		(data->soc == SOC_ARCH_EXYNOS7) ? EXYNOS7_TMU_TEMP_MASK
-						: EXYNOS_TMU_TEMP_MASK;
+	u16 tmu_temp_mask = exynos_tmu_temp_mask(data);
+	u16 temp_error2_mask = (data->soc == SOC_ARCH_EXYNOS7570) ?
+			       EXYNOS7570_TMU_TEMP_MASK : EXYNOS_TMU_TEMP_MASK;
+	u8 temp_error2_shift = (data->soc == SOC_ARCH_EXYNOS7570) ?
+			       EXYNOS7570_TRIMINFO_85_SHIFT :
+			       EXYNOS_TRIMINFO_85_SHIFT;
 
 	data->temp_error1 = trim_info & tmu_temp_mask;
-	data->temp_error2 = ((trim_info >> EXYNOS_TRIMINFO_85_SHIFT) &
-				EXYNOS_TMU_TEMP_MASK);
+	data->temp_error2 = ((trim_info >> temp_error2_shift) &
+				temp_error2_mask);
 
 	if (!data->temp_error1 ||
 	    (data->min_efuse_value > data->temp_error1) ||
 	    (data->temp_error1 > data->max_efuse_value))
-		data->temp_error1 = data->efuse_value & EXYNOS_TMU_TEMP_MASK;
+		data->temp_error1 = data->efuse_value & tmu_temp_mask;
 
 	if (!data->temp_error2)
 		data->temp_error2 =
-			(data->efuse_value >> EXYNOS_TRIMINFO_85_SHIFT) &
-			EXYNOS_TMU_TEMP_MASK;
+			(data->efuse_value >> temp_error2_shift) &
+			temp_error2_mask;
 }
 
 static int exynos_tmu_initialize(struct platform_device *pdev)
@@ -261,12 +371,18 @@ static int exynos_tmu_initialize(struct platform_device *pdev)
 	if (!IS_ERR(data->clk_sec))
 		clk_enable(data->clk_sec);
 
-	status = readb(data->base + EXYNOS_TMU_REG_STATUS);
-	if (!status) {
-		ret = -EBUSY;
-	} else {
+	if (data->soc == SOC_ARCH_EXYNOS7570) {
+		/* Exynos7570 uses a 32-bit STATUS register polled in its init. */
 		data->tmu_initialize(pdev);
 		data->tmu_clear_irqs(data);
+	} else {
+		status = readb(data->base + EXYNOS_TMU_REG_STATUS);
+		if (!status) {
+			ret = -EBUSY;
+		} else {
+			data->tmu_initialize(pdev);
+			data->tmu_clear_irqs(data);
+		}
 	}
 
 	if (!IS_ERR(data->clk_sec))
@@ -351,16 +467,12 @@ static void exynos_tmu_update_bit(struct exynos_tmu_data *data, int reg_off,
 static void exynos_tmu_update_temp(struct exynos_tmu_data *data, int reg_off,
 				   int bit_off, u8 temp)
 {
-	u16 tmu_temp_mask;
+	u16 tmu_temp_mask = exynos_tmu_temp_mask(data);
 	u32 th;
-
-	tmu_temp_mask =
-		(data->soc == SOC_ARCH_EXYNOS7) ? EXYNOS7_TMU_TEMP_MASK
-						: EXYNOS_TMU_TEMP_MASK;
 
 	th = readl(data->base + reg_off);
 	th &= ~(tmu_temp_mask << bit_off);
-	th |= temp_to_code(data, temp) << bit_off;
+	th |= (temp_to_code(data, temp) & tmu_temp_mask) << bit_off;
 	writel(th, data->base + reg_off);
 }
 
@@ -582,6 +694,78 @@ static void exynos7_tmu_initialize(struct platform_device *pdev)
 	sanitize_temp_error(data, trim_info);
 }
 
+static void exynos7570_tmu_set_low_temp(struct exynos_tmu_data *data, u8 temp)
+{
+	exynos_tmu_update_temp(data, EXYNOS7570_THD_TEMP_FALL0_1, 0, temp);
+	exynos_tmu_update_bit(data, EXYNOS7570_TMU_REG_INTEN,
+			      EXYNOS_TMU_INTEN_FALL0_SHIFT, true);
+}
+
+static void exynos7570_tmu_set_high_temp(struct exynos_tmu_data *data, u8 temp)
+{
+	exynos_tmu_update_temp(data, EXYNOS7570_THD_TEMP_RISE0_1, 16, temp);
+	exynos_tmu_update_bit(data, EXYNOS7570_TMU_REG_INTEN,
+			      EXYNOS_TMU_INTEN_RISE0_SHIFT + 1, true);
+}
+
+static void exynos7570_tmu_disable_low(struct exynos_tmu_data *data)
+{
+	exynos_tmu_update_bit(data, EXYNOS7570_TMU_REG_INTEN,
+			      EXYNOS_TMU_INTEN_FALL0_SHIFT, false);
+}
+
+static void exynos7570_tmu_disable_high(struct exynos_tmu_data *data)
+{
+	exynos_tmu_update_bit(data, EXYNOS7570_TMU_REG_INTEN,
+			      EXYNOS_TMU_INTEN_RISE0_SHIFT + 1, false);
+}
+
+static void exynos7570_tmu_set_crit_temp(struct exynos_tmu_data *data, u8 temp)
+{
+	exynos_tmu_update_temp(data, EXYNOS7570_THD_TEMP_RISE6_7, 16, temp);
+	exynos_tmu_update_bit(data, EXYNOS7570_TMU_REG_INTEN,
+			      EXYNOS_TMU_INTEN_RISE0_SHIFT + 7, true);
+}
+
+static void exynos7570_tmu_initialize(struct platform_device *pdev)
+{
+	struct exynos_tmu_data *data = platform_get_drvdata(pdev);
+	unsigned int trim_info, con, status;
+	int timeout, cal_type;
+
+	/* If THERM_TRIP_EN is already enabled, disable it to prevent abnormal HW trip */
+	con = readl(data->base + EXYNOS_TMU_REG_CONTROL);
+	con &= ~BIT(EXYNOS_TMU_THERM_TRIP_EN_SHIFT);
+	writel(con, data->base + EXYNOS_TMU_REG_CONTROL);
+
+	timeout = 10;
+	while (1) {
+		status = readl(data->base + EXYNOS_TMU_REG_STATUS);
+		if (status & 0x1)
+			break;
+
+		timeout--;
+		if (!timeout)
+			break;
+
+		udelay(5);
+	}
+
+	trim_info = readl(data->base + EXYNOS_TMU_REG_TRIMINFO);
+
+	cal_type = (trim_info & EXYNOS7570_TRIMINFO_CALIB_SEL_MASK) >>
+		   EXYNOS7570_TRIMINFO_CALIB_SEL_SHIFT;
+	if (cal_type)
+		data->cal_type = TYPE_TWO_POINT_TRIMMING;
+	else
+		data->cal_type = TYPE_ONE_POINT_TRIMMING;
+
+	sanitize_temp_error(data, trim_info);
+
+	dev_info(&pdev->dev, "Calibration type is %d-point calibration\n",
+		 cal_type ? 2 : 1);
+}
+
 static void exynos4210_tmu_control(struct platform_device *pdev, bool on)
 {
 	struct exynos_tmu_data *data = platform_get_drvdata(pdev);
@@ -633,6 +817,74 @@ static void exynos7_tmu_control(struct platform_device *pdev, bool on)
 	writel(con, data->base + EXYNOS_TMU_REG_CONTROL);
 }
 
+static void exynos7570_tmu_control(struct platform_device *pdev, bool on)
+{
+	struct exynos_tmu_data *data = platform_get_drvdata(pdev);
+	unsigned int con, ctrl1, status;
+	u32 ptat_cont, buf_cont;
+	int timeout;
+
+	/* If THERM_TRIP_EN is already enabled, disable it to prevent abnormal HW trip */
+	con = readl(data->base + EXYNOS_TMU_REG_CONTROL);
+	con &= ~BIT(EXYNOS_TMU_THERM_TRIP_EN_SHIFT);
+	writel(con, data->base + EXYNOS_TMU_REG_CONTROL);
+
+	/* TEM1455X: VREF/gain bits in CONTROL are left untouched. */
+	con &= ~(EXYNOS_TMU_TRIP_MODE_MASK << EXYNOS_TMU_TRIP_MODE_SHIFT);
+	con |= EXYNOS_NOISE_CANCEL_MODE << EXYNOS_TMU_TRIP_MODE_SHIFT;
+
+	if (on) {
+		con |= BIT(EXYNOS_TMU_CORE_EN_SHIFT);
+		con |= BIT(EXYNOS_TMU_THERM_TRIP_EN_SHIFT);
+	} else {
+		con &= ~BIT(EXYNOS_TMU_CORE_EN_SHIFT);
+		con &= ~BIT(EXYNOS_TMU_THERM_TRIP_EN_SHIFT);
+	}
+
+	/* TEM1455X: MUX_ADDR must be 0, PTAT/BUF OTP goes to CONTROL1. */
+	con &= ~EXYNOS7570_TMU_MUX_MASK;
+
+	ptat_cont = exynos7570_get_ptat_cont(data) &
+		     EXYNOS7570_CONTROL1_PTAT_CON_MASK;
+	ptat_cont <<= EXYNOS7570_CONTROL1_PTAT_CON_SHIFT;
+
+	buf_cont = readl(data->base + EXYNOS_TMU_REG_TRIMINFO1);
+	buf_cont = (buf_cont >> EXYNOS7570_TRIMINFO1_BUF_SHIFT) &
+		   EXYNOS7570_TRIMINFO1_BUF_MASK;
+	buf_cont <<= EXYNOS7570_CONTROL1_BUF_CONT_SHIFT;
+
+	ctrl1 = readl(data->base + EXYNOS_TMU_REG_CONTROL1);
+	ctrl1 &= ~((EXYNOS7570_CONTROL1_PTAT_CON_MASK <<
+		    EXYNOS7570_CONTROL1_PTAT_CON_SHIFT) |
+		   (EXYNOS7570_CONTROL1_BUF_CONT_MASK <<
+		    EXYNOS7570_CONTROL1_BUF_CONT_SHIFT));
+	ctrl1 |= ptat_cont | buf_cont;
+	writel(ctrl1, data->base + EXYNOS_TMU_REG_CONTROL1);
+
+	/*
+	 * INTEN is managed by set_trips()/set_crit_temp(); do not overwrite it
+	 * here so configured thresholds stay enabled.
+	 */
+	writel(con, data->base + EXYNOS_TMU_REG_CONTROL);
+
+	timeout = 10;
+	while (1) {
+		status = readl(data->base + EXYNOS_TMU_REG_STATUS);
+		if (status & 0x1)
+			break;
+
+		timeout--;
+		if (!timeout)
+			break;
+
+		udelay(5);
+	}
+
+	ctrl1 = readl(data->base + EXYNOS_TMU_REG_CONTROL1);
+	ctrl1 |= BIT(EXYNOS7570_CONTROL1_LPI0_SHIFT);
+	writel(ctrl1, data->base + EXYNOS_TMU_REG_CONTROL1);
+}
+
 static int exynos_get_temp(struct thermal_zone_device *tz, int *temp)
 {
 	struct exynos_tmu_data *data = thermal_zone_device_priv(tz);
@@ -666,24 +918,27 @@ static int exynos_get_temp(struct thermal_zone_device *tz, int *temp)
 static u32 get_emul_con_reg(struct exynos_tmu_data *data, unsigned int val,
 			    int temp)
 {
+	u32 emul_time = EXYNOS_EMUL_TIME;
+	u32 data_shift = EXYNOS_EMUL_DATA_SHIFT;
+	u32 data_mask = EXYNOS_EMUL_DATA_MASK;
+
+	if (data->soc == SOC_ARCH_EXYNOS7570) {
+		emul_time = EXYNOS7570_EMUL_TIME;
+		data_shift = EXYNOS7570_EMUL_DATA_SHIFT;
+		data_mask = EXYNOS7570_EMUL_DATA_MASK;
+	} else if (data->soc == SOC_ARCH_EXYNOS7) {
+		data_shift = EXYNOS7_EMUL_DATA_SHIFT;
+		data_mask = EXYNOS7_EMUL_DATA_MASK;
+	}
+
 	if (temp) {
 		temp /= MCELSIUS;
 
 		val &= ~(EXYNOS_EMUL_TIME_MASK << EXYNOS_EMUL_TIME_SHIFT);
-		val |= (EXYNOS_EMUL_TIME << EXYNOS_EMUL_TIME_SHIFT);
-		if (data->soc == SOC_ARCH_EXYNOS7) {
-			val &= ~(EXYNOS7_EMUL_DATA_MASK <<
-				EXYNOS7_EMUL_DATA_SHIFT);
-			val |= (temp_to_code(data, temp) <<
-				EXYNOS7_EMUL_DATA_SHIFT) |
-				EXYNOS_EMUL_ENABLE;
-		} else {
-			val &= ~(EXYNOS_EMUL_DATA_MASK <<
-				EXYNOS_EMUL_DATA_SHIFT);
-			val |= (temp_to_code(data, temp) <<
-				EXYNOS_EMUL_DATA_SHIFT) |
-				EXYNOS_EMUL_ENABLE;
-		}
+		val |= (emul_time << EXYNOS_EMUL_TIME_SHIFT);
+		val &= ~(data_mask << data_shift);
+		val |= ((temp_to_code(data, temp) & data_mask) << data_shift) |
+			EXYNOS_EMUL_ENABLE;
 	} else {
 		val &= ~EXYNOS_EMUL_ENABLE;
 	}
@@ -703,6 +958,8 @@ static void exynos4412_tmu_set_emulation(struct exynos_tmu_data *data,
 		emul_con = EXYNOS5433_TMU_EMUL_CON;
 	else if (data->soc == SOC_ARCH_EXYNOS7)
 		emul_con = EXYNOS7_TMU_REG_EMUL_CON;
+	else if (data->soc == SOC_ARCH_EXYNOS7570)
+		emul_con = EXYNOS7570_TMU_REG_EMUL_CON;
 	else
 		emul_con = EXYNOS_EMUL_CON;
 
@@ -756,6 +1013,16 @@ static int exynos7_tmu_read(struct exynos_tmu_data *data)
 		EXYNOS7_TMU_TEMP_MASK;
 }
 
+static int exynos7570_tmu_read(struct exynos_tmu_data *data)
+{
+	/*
+	 * Stock uses the CPU path (no GPU valid-bit check) for CPUCL0; the
+	 * single Exynos7570 thermal zone reports that sensor.
+	 */
+	return readl(data->base + EXYNOS_TMU_REG_CURRENT_TEMP) &
+		EXYNOS7570_TMU_TEMP_MASK;
+}
+
 static irqreturn_t exynos_tmu_threaded_irq(int irq, void *id)
 {
 	struct exynos_tmu_data *data = id;
@@ -785,6 +1052,9 @@ static void exynos4210_tmu_clear_irqs(struct exynos_tmu_data *data)
 	} else if (data->soc == SOC_ARCH_EXYNOS7) {
 		tmu_intstat = EXYNOS7_TMU_REG_INTPEND;
 		tmu_intclear = EXYNOS7_TMU_REG_INTPEND;
+	} else if (data->soc == SOC_ARCH_EXYNOS7570) {
+		tmu_intstat = EXYNOS7570_TMU_REG_INTPEND;
+		tmu_intclear = EXYNOS7570_TMU_REG_INTCLEAR;
 	} else if (data->soc == SOC_ARCH_EXYNOS5433) {
 		tmu_intstat = EXYNOS5433_TMU_REG_INTPEND;
 		tmu_intclear = EXYNOS5433_TMU_REG_INTPEND;
@@ -833,6 +1103,9 @@ static const struct of_device_id exynos_tmu_match[] = {
 	}, {
 		.compatible = "samsung,exynos7-tmu",
 		.data = (const void *)SOC_ARCH_EXYNOS7,
+	}, {
+		.compatible = "samsung,exynos7570-tmu",
+		.data = (const void *)SOC_ARCH_EXYNOS7570,
 	},
 	{ },
 };
@@ -945,6 +1218,24 @@ static int exynos_map_dt_data(struct platform_device *pdev)
 		data->min_efuse_value = 15;
 		data->max_efuse_value = 100;
 		break;
+	case SOC_ARCH_EXYNOS7570:
+		data->tmu_set_low_temp = exynos7570_tmu_set_low_temp;
+		data->tmu_set_high_temp = exynos7570_tmu_set_high_temp;
+		data->tmu_disable_low = exynos7570_tmu_disable_low;
+		data->tmu_disable_high = exynos7570_tmu_disable_high;
+		data->tmu_set_crit_temp = exynos7570_tmu_set_crit_temp;
+		data->tmu_initialize = exynos7570_tmu_initialize;
+		data->tmu_control = exynos7570_tmu_control;
+		data->tmu_read = exynos7570_tmu_read;
+		data->tmu_set_emulation = exynos4412_tmu_set_emulation;
+		data->tmu_clear_irqs = exynos4210_tmu_clear_irqs;
+		data->gain = 5;
+		data->reference_voltage = 16;
+		data->efuse_value = 50;
+		data->min_efuse_value = 1;
+		data->max_efuse_value = EXYNOS7570_TMU_TEMP_MASK;
+		data->default_ptat_cont = 1;
+		break;
 	default:
 		dev_err(&pdev->dev, "Platform not supported\n");
 		return -EINVAL;
@@ -1036,6 +1327,11 @@ static int exynos_tmu_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	if (data->soc == SOC_ARCH_EXYNOS7570 &&
+	    of_property_read_u32(dev->of_node, "samsung,default-ptat-cont",
+				 &data->default_ptat_cont))
+		data->default_ptat_cont = 1;
+
 	data->clk = devm_clk_get(dev, "tmu_apbif");
 	if (IS_ERR(data->clk))
 		return dev_err_probe(dev, PTR_ERR(data->clk), "Failed to get clock\n");
@@ -1108,10 +1404,17 @@ static int exynos_tmu_probe(struct platform_device *pdev)
 	}
 
 	exynos_tmu_control(pdev, true);
+
+	/*
+	 * The zone was enabled during registration while TMU was still off,
+	 * so get_temp() returned -EAGAIN. Refresh it now that TMU is running.
+	 */
+	thermal_zone_device_update(data->tzd, THERMAL_EVENT_UNSPECIFIED);
 	return 0;
 
 err_sclk:
-	clk_disable_unprepare(data->sclk);
+	if (!IS_ERR_OR_NULL(data->sclk))
+		clk_disable_unprepare(data->sclk);
 err_clk:
 	clk_unprepare(data->clk);
 err_clk_sec:
@@ -1126,7 +1429,8 @@ static void exynos_tmu_remove(struct platform_device *pdev)
 
 	exynos_tmu_control(pdev, false);
 
-	clk_disable_unprepare(data->sclk);
+	if (!IS_ERR_OR_NULL(data->sclk))
+		clk_disable_unprepare(data->sclk);
 	clk_unprepare(data->clk);
 	if (!IS_ERR(data->clk_sec))
 		clk_unprepare(data->clk_sec);
@@ -1143,9 +1447,12 @@ static int exynos_tmu_suspend(struct device *dev)
 static int exynos_tmu_resume(struct device *dev)
 {
 	struct platform_device *pdev = to_platform_device(dev);
+	struct exynos_tmu_data *data = platform_get_drvdata(pdev);
 
 	exynos_tmu_initialize(pdev);
 	exynos_tmu_control(pdev, true);
+	if (data->tzd)
+		thermal_zone_device_update(data->tzd, THERMAL_EVENT_UNSPECIFIED);
 
 	return 0;
 }

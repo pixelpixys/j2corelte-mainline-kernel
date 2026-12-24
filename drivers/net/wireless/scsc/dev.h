@@ -876,6 +876,7 @@ struct slsi_dev {
 
 	/* Configuration */
 	u8                         hw_addr[ETH_ALEN];
+	bool                       hw_mac_initialized;
 	char                       *mib_file_name;
 	char                       *local_mib_file_name;
 	char                       *maddr_file_name;

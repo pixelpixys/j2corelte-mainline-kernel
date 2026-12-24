@@ -9,6 +9,7 @@
 #include <linux/version.h>
 #include <linux/firmware.h>
 #include <linux/wakelock.h>
+#include <linux/suspend.h>
 #include <scsc/scsc_mx.h>
 #include <scsc/scsc_logring.h>
 
@@ -20,6 +21,19 @@
 #include "srvman.h"
 #include "servman_messages.h"
 #include "mxmgmt_transport.h"
+
+/*
+ * Do not report wakeup events from service transactions performed inside
+ * system suspend/resume callbacks: pm_stay_awake() during dpm_suspend makes
+ * pm_wakeup_pending() abort the suspend with -EBUSY.  WLBT is powered down
+ * at that point, so this lock is only protecting the synchronous
+ * start/stop/open/close handshake.
+ */
+static inline void srvman_wake_lock(struct srvman *srvman)
+{
+	if (pm_suspend_target_state == PM_SUSPEND_ON)
+		wake_lock(&srvman->sm_wake_lock);
+}
 
 static ulong sm_completion_timeout_ms = 1000;
 module_param(sm_completion_timeout_ms, ulong, S_IRUGO | S_IWUSR);
@@ -241,7 +255,7 @@ int scsc_mx_service_start(struct scsc_service *service, scsc_mifram_ref ref)
 		return 0;
 #endif
 	mutex_lock(&srvman->api_access_mutex);
-	wake_lock(&srvman->sm_wake_lock);
+	srvman_wake_lock(srvman);
 	if (srvman->error) {
 		tval = ns_to_timespec64(mxman->last_panic_time);
 		SCSC_TAG_ERR(MXMAN, "error: refused due to previous f/w failure scsc_panic_code=0x%x happened at [%6lu.%06ld]\n",
@@ -319,7 +333,7 @@ int scsc_mx_service_stop(struct scsc_service *service)
 		return 0;
 #endif
 	mutex_lock(&srvman->api_access_mutex);
-	wake_lock(&srvman->sm_wake_lock);
+	srvman_wake_lock(srvman);
 	if (srvman->error) {
 		tval = ns_to_timespec64(mxman->last_panic_time);
 		SCSC_TAG_ERR(MXMAN, "error: refused due to previous f/w failure scsc_panic_code=0x%x happened at [%6lu.%06ld]\n",
@@ -462,7 +476,7 @@ int scsc_mx_service_close(struct scsc_service *service)
 
 	SCSC_TAG_INFO(MXMAN, "\n");
 	mutex_lock(&srvman->api_access_mutex);
-	wake_lock(&srvman->sm_wake_lock);
+	srvman_wake_lock(srvman);
 	if (srvman->error) {
 		tval = ns_to_timespec64(mxman->last_panic_time);
 		SCSC_TAG_ERR(MXMAN, "error: refused due to previous f/w failure scsc_panic_code=0x%x happened at [%6lu.%06ld]\n",
@@ -502,7 +516,7 @@ struct scsc_service *scsc_mx_service_open(struct scsc_mx *mx, enum scsc_service_
 	SCSC_TAG_INFO(MXMAN, "\n");
 
 	mutex_lock(&srvman->api_access_mutex);
-	wake_lock(&srvman->sm_wake_lock);
+	srvman_wake_lock(srvman);
 	if (srvman->error) {
 		tval = ns_to_timespec64(mxman->last_panic_time);
 		SCSC_TAG_ERR(MXMAN, "error: refused due to previous f/w failure scsc_panic_code=0x%x happened at [%6lu.%06ld]\n",

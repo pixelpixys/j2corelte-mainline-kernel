@@ -464,6 +464,17 @@ config INPUT_CM109
 	  To compile this driver as a module, choose M here: the module will be
 	  called cm109.
 
+config INPUT_SEC_VIB
+	tristate "Samsung Exynos 7570 / S2MPU06 vibrator support"
+	depends on REGULATOR
+	help
+	  Say Y here to enable the timed_output vibrator driver used on
+	  Samsung Exynos 7570 boards with an S2MPU06 PMIC (VDD_MOTOR_3P3
+	  regulator).  It exposes /sys/class/timed_output/vibrator/enable.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called sec-vib.
+
 config INPUT_REGULATOR_HAPTIC
 	tristate "Regulator haptics support"
 	depends on REGULATOR

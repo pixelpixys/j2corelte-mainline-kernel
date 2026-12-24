@@ -275,7 +275,7 @@ static irqreturn_t s2mpu06_irq_thread(int irq, void *data)
 		return IRQ_NONE;
 	}
 
-	pr_info("%s: interrupt source(0x%02x)\n", __func__, irq_src);
+	pr_debug("%s: interrupt source(0x%02x)\n", __func__, irq_src);
 
 	if (irq_src & S2MPU06_IRQSRC_PMIC) {
 		/* PMIC_INT */
@@ -287,13 +287,13 @@ static irqreturn_t s2mpu06_irq_thread(int irq, void *data)
 			return IRQ_NONE;
 		}
 
-		pr_info("%s: pmic interrupt(0x%02x, 0x%02x, 0x%02x)\n",
+		pr_debug("%s: pmic interrupt(0x%02x, 0x%02x, 0x%02x)\n",
 			__func__, irq_reg[PMIC_INT1], irq_reg[PMIC_INT2],
 			irq_reg[PMIC_INT3]);
 
-		pr_info("%s: pmic interrupt mask(0x%02x, 0x%02x, 0x%02x)\n",
-			__func__, s2mpu06->irq_masks_cur[PMIC_INT1], 
-			s2mpu06->irq_masks_cur[PMIC_INT2], 
+		pr_debug("%s: pmic interrupt mask(0x%02x, 0x%02x, 0x%02x)\n",
+			__func__, s2mpu06->irq_masks_cur[PMIC_INT1],
+			s2mpu06->irq_masks_cur[PMIC_INT2],
 			s2mpu06->irq_masks_cur[PMIC_INT3]);
 	}
 
@@ -320,11 +320,11 @@ static irqreturn_t s2mpu06_irq_thread(int irq, void *data)
 			return IRQ_NONE;
 		}
 
-		pr_info("%s: charger interrupt(0x%02x, 0x%02x, 0x%02x, 0x%02x)\n",
+		pr_debug("%s: charger interrupt(0x%02x, 0x%02x, 0x%02x, 0x%02x)\n",
 			__func__, irq_reg[CHG_INT1], irq_reg[CHG_INT2], irq_reg[CHG_INT3],
 			irq_reg[CHG_PMIC_INT]);
 
-		pr_info("%s: charger interrupt mask(0x%02x, 0x%02x, 0x%02x, 0x%02x)\n",
+		pr_debug("%s: charger interrupt mask(0x%02x, 0x%02x, 0x%02x, 0x%02x)\n",
 			__func__, s2mpu06->irq_masks_cur[CHG_INT1],
 			s2mpu06->irq_masks_cur[CHG_INT2], s2mpu06->irq_masks_cur[CHG_INT3],
 			s2mpu06->irq_masks_cur[CHG_PMIC_INT]);
@@ -339,10 +339,10 @@ static irqreturn_t s2mpu06_irq_thread(int irq, void *data)
 				MFD_DEV_NAME, __func__, ret);
 			return IRQ_NONE;
 		}
-		pr_info("%s: fuelgauge interrupt(0x%02x)\n", __func__,
+		pr_debug("%s: fuelgauge interrupt(0x%02x)\n", __func__,
 			irq_reg[FG_INT]);
 
-		pr_info("%s: fuelgauge interrupt mask(0x%02x)\n", __func__,
+		pr_debug("%s: fuelgauge interrupt mask(0x%02x)\n", __func__,
 			s2mpu06->irq_masks_cur[FG_INT]);
 	}
 	/* Apply masking */
@@ -352,7 +352,7 @@ static irqreturn_t s2mpu06_irq_thread(int irq, void *data)
 	/* Report */
 	for (i = 0; i < S2MPU06_IRQ_NR; i++) {
 		if (irq_reg[s2mpu06_irqs[i].group] & s2mpu06_irqs[i].mask) {
-			pr_info("%s: interrupt caused by %s\n", __func__, s2mpu06_irqs_name[i]);
+			pr_debug("%s: interrupt caused by %s\n", __func__, s2mpu06_irqs_name[i]);
 			handle_nested_irq(s2mpu06->irq_base + i);
 		}
 	}
@@ -367,13 +367,13 @@ int s2mpu06_irq_init(struct s2mpu06_dev *s2mpu06)
 	u8 i2c_data;
 	int cur_irq;
 
-	if (!s2mpu06->irq_gpio) {
+	if (s2mpu06->irq_gpio < 0) {
 		dev_warn(s2mpu06->dev, "No interrupt specified.\n");
 		s2mpu06->irq_base = 0;
 		return 0;
 	}
 
-	if (!s2mpu06->irq_base) {
+	if (s2mpu06->irq_base <= 0) {
 		dev_err(s2mpu06->dev, "No interrupt base specified.\n");
 		return 0;
 	}
@@ -381,17 +381,13 @@ int s2mpu06_irq_init(struct s2mpu06_dev *s2mpu06)
 	mutex_init(&s2mpu06->irqlock);
 
 	s2mpu06->irq = gpio_to_irq(s2mpu06->irq_gpio);
+	if (s2mpu06->irq < 0) {
+		dev_err(s2mpu06->dev, "failed to get irq for gpio %d: %d\n",
+			s2mpu06->irq_gpio, s2mpu06->irq);
+		return s2mpu06->irq;
+	}
 	pr_info("%s:%s irq=%d, irq->gpio=%d\n", MFD_DEV_NAME, __func__,
 			s2mpu06->irq, s2mpu06->irq_gpio);
-
-	ret = gpio_request(s2mpu06->irq_gpio, "if_pmic_irq");
-	if (ret) {
-		dev_err(s2mpu06->dev, "%s: failed requesting gpio %d\n",
-			__func__, s2mpu06->irq_gpio);
-		return ret;
-	}
-	gpio_direction_input(s2mpu06->irq_gpio);
-	gpio_free(s2mpu06->irq_gpio);
 
 	/* Mask individual interrupt sources */
 	for (i = 0; i < S2MPU06_IRQ_GROUP_NR; i++) {
@@ -455,6 +451,7 @@ int s2mpu06_irq_init(struct s2mpu06_dev *s2mpu06)
 	if (ret) {
 		dev_err(s2mpu06->dev, "Failed to request IRQ %d: %d\n",
 			s2mpu06->irq, ret);
+		s2mpu06->irq = 0;
 		return ret;
 	}
 
@@ -463,6 +460,8 @@ int s2mpu06_irq_init(struct s2mpu06_dev *s2mpu06)
 
 void s2mpu06_irq_exit(struct s2mpu06_dev *s2mpu06)
 {
-	if (s2mpu06->irq)
+	if (s2mpu06->irq > 0) {
 		free_irq(s2mpu06->irq, s2mpu06);
+		s2mpu06->irq = 0;
+	}
 }

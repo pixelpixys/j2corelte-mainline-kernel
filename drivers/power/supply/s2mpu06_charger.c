@@ -7,11 +7,13 @@
  * Only enables charging with fixed limits and reports the input status;
  * cable-type detection (MUIC) is not ported.
  */
+#include <linux/interrupt.h>
 #include <linux/mfd/samsung/s2mpu06.h>
 #include <linux/mfd/samsung/s2mpu06-private.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
+#include <linux/workqueue.h>
 
 #define CHG_REG_STATUS1		0x09
 #define CHG_REG_CTRL1		0x0D	/* input current limit (10 mA/step) */
@@ -41,8 +43,10 @@
 #define TOPOFF_MA		260
 
 struct s2mpu06_chg {
+	struct s2mpu06_dev *mfd;
 	struct i2c_client *i2c;
 	struct power_supply *psy;
+	struct delayed_work recheck_work;
 };
 
 /* SPEEDY addresses a register as (block << 8) | reg in a single message,
@@ -179,12 +183,39 @@ static const struct power_supply_desc s2mpu06_chg_desc = {
 	.get_property	= s2mpu06_chg_get_property,
 };
 
+static void s2mpu06_chg_recheck_work(struct work_struct *work)
+{
+	struct s2mpu06_chg *chg = container_of(work, struct s2mpu06_chg,
+					       recheck_work.work);
+
+	power_supply_changed(chg->psy);
+}
+
+static irqreturn_t s2mpu06_chg_irq(int irq, void *data)
+{
+	struct s2mpu06_chg *chg = data;
+
+	power_supply_changed(chg->psy);
+	/* Fuelgauge current direction settles a few seconds after the plug
+	 * event; notify again so healthd picks up the new battery status
+	 * instead of waiting for its 60 s poll.
+	 */
+	mod_delayed_work(system_wq, &chg->recheck_work, msecs_to_jiffies(4000));
+	return IRQ_HANDLED;
+}
+
 static int s2mpu06_chg_probe(struct platform_device *pdev)
 {
+	static const int chg_irqs[] = {
+		S2MPU06_CHG_IRQ_CHGVIN_INT2,
+		S2MPU06_CHG_IRQ_CIN2BAT_INT2,
+		S2MPU06_CHG_IRQ_CHGSTS_INT3,
+	};
 	struct s2mpu06_dev *mfd = dev_get_drvdata(pdev->dev.parent);
 	struct power_supply_config cfg = { };
 	struct s2mpu06_chg *chg;
-	int ret;
+	u8 tmp;
+	int i, ret;
 
 	if (!mfd || !mfd->charger)
 		return -ENODEV;
@@ -192,8 +223,10 @@ static int s2mpu06_chg_probe(struct platform_device *pdev)
 	chg = devm_kzalloc(&pdev->dev, sizeof(*chg), GFP_KERNEL);
 	if (!chg)
 		return -ENOMEM;
+	chg->mfd = mfd;
 	chg->i2c = mfd->charger;
 	cfg.drv_data = chg;
+	INIT_DELAYED_WORK(&chg->recheck_work, s2mpu06_chg_recheck_work);
 
 	ret = chg_init_hw(chg);
 	if (ret)
@@ -201,7 +234,33 @@ static int s2mpu06_chg_probe(struct platform_device *pdev)
 
 	chg->psy = devm_power_supply_register(&pdev->dev, &s2mpu06_chg_desc,
 					      &cfg);
-	return PTR_ERR_OR_ZERO(chg->psy);
+	if (IS_ERR(chg->psy))
+		return PTR_ERR(chg->psy);
+
+	/*
+	 * Report VBUS plug/unplug and charge-status changes as soon as the PMIC
+	 * raises its interrupt, instead of waiting for the health HAL's 60 s
+	 * poll.  Clear stale latched bits before unmasking the nested IRQs.
+	 */
+	if (mfd->irq_base > 0 && mfd->irq > 0) {
+		chg_read8(chg->i2c, S2MPU06_CHG_REG_INT1, &tmp);
+		chg_read8(chg->i2c, S2MPU06_CHG_REG_INT2, &tmp);
+		chg_read8(chg->i2c, S2MPU06_CHG_REG_INT3, &tmp);
+
+		for (i = 0; i < ARRAY_SIZE(chg_irqs); i++) {
+			int irq = mfd->irq_base + chg_irqs[i];
+
+			ret = devm_request_threaded_irq(&pdev->dev, irq,
+					NULL, s2mpu06_chg_irq,
+					IRQF_ONESHOT, "s2mpu06-chg", chg);
+			if (ret)
+				dev_warn(&pdev->dev,
+					 "failed to request charger IRQ %d: %d\n",
+					 irq, ret);
+		}
+	}
+
+	return 0;
 }
 
 static struct platform_driver s2mpu06_chg_driver = {

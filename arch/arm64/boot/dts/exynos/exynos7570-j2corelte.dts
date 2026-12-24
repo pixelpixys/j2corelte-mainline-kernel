@@ -4,6 +4,7 @@
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/thermal/thermal.h>
 
 / {
 	model = "Samsung Galaxy J2 Core (SM-J260F, Exynos 7570)";
@@ -64,6 +65,17 @@
 			reg = <0x0 0x79000000 0x0 0x400000>;
 			no-map;
 		};
+
+		/* Keep the bootloader ECT table for ASV/voltage extraction. */
+		ect_reserved: ect@7e0fa000 {
+			reg = <0x0 0x7e0fa000 0x0 0x6000>;
+			no-map;
+		};
+
+		modem_if: modem_if@73400000 {
+			compatible = "exynos,modem_if";
+			reg = <0x0 0x73400000 0x0 0x4c00000>;
+		};
 	};
 
 	cpus {
@@ -77,6 +89,8 @@
 			enable-method = "psci";
 			clocks = <&clock 4>;
 			operating-points-v2 = <&cpu0_opp_table>;
+			cpu-supply = <&buck1_reg>;
+			#cooling-cells = <2>;
 		};
 
 		cpu1: cpu@1 {
@@ -86,6 +100,8 @@
 			enable-method = "psci";
 			clocks = <&clock 4>;
 			operating-points-v2 = <&cpu0_opp_table>;
+			cpu-supply = <&buck1_reg>;
+			#cooling-cells = <2>;
 		};
 
 		cpu2: cpu@2 {
@@ -95,6 +111,8 @@
 			enable-method = "psci";
 			clocks = <&clock 4>;
 			operating-points-v2 = <&cpu0_opp_table>;
+			cpu-supply = <&buck1_reg>;
+			#cooling-cells = <2>;
 		};
 
 		cpu3: cpu@3 {
@@ -104,6 +122,8 @@
 			enable-method = "psci";
 			clocks = <&clock 4>;
 			operating-points-v2 = <&cpu0_opp_table>;
+			cpu-supply = <&buck1_reg>;
+			#cooling-cells = <2>;
 		};
 	};
 
@@ -111,35 +131,59 @@
 		compatible = "operating-points-v2";
 		opp-shared;
 
-		opp-390000000 {
-			opp-hz = /bits/ 64 <390000000>;
+		/*
+		 * ECT table_ver=6, group=5 (ASV/SSA adjustments are zero).
+		 * opp-microvolt triplet is <target min max>; the shared BUCK1
+		 * range is open up to 1.3V so regulator core picks max(CPU,GPU)
+		 * voltage while BUCK1 stays above the 750mV board floor.
+		 */
+		opp-344500000 {
+			opp-hz = /bits/ 64 <344500000>;
+			opp-microvolt = <600000 600000 1300000>;
+		};
+		opp-448500000 {
+			opp-hz = /bits/ 64 <448500000>;
+			opp-microvolt = <606250 606250 1300000>;
 		};
 		opp-546000000 {
 			opp-hz = /bits/ 64 <546000000>;
+			opp-microvolt = <643750 643750 1300000>;
 		};
-		opp-754000000 {
-			opp-hz = /bits/ 64 <754000000>;
+		opp-676000000 {
+			opp-hz = /bits/ 64 <676000000>;
+			opp-microvolt = <681250 681250 1300000>;
 		};
-		opp-910000000 {
-			opp-hz = /bits/ 64 <910000000>;
+		opp-756600000 {
+			opp-hz = /bits/ 64 <756600000>;
+			opp-microvolt = <706250 706250 1300000>;
 		};
-		opp-1092000000 {
-			opp-hz = /bits/ 64 <1092000000>;
+		opp-828750000 {
+			opp-hz = /bits/ 64 <828750000>;
+			opp-microvolt = <725000 725000 1300000>;
 		};
-		opp-1248000000 {
-			opp-hz = /bits/ 64 <1248000000>;
+		opp-962000000 {
+			opp-hz = /bits/ 64 <962000000>;
+			opp-microvolt = <762500 762500 1300000>;
+		};
+		opp-1040000000 {
+			opp-hz = /bits/ 64 <1040000000>;
+			opp-microvolt = <787500 787500 1300000>;
+		};
+		opp-1144000000 {
+			opp-hz = /bits/ 64 <1144000000>;
+			opp-microvolt = <825000 825000 1300000>;
+		};
+		opp-1274000000 {
+			opp-hz = /bits/ 64 <1274000000>;
+			opp-microvolt = <881250 881250 1300000>;
 		};
 		opp-1378000000 {
 			opp-hz = /bits/ 64 <1378000000>;
+			opp-microvolt = <925000 925000 1300000>;
 		};
 		opp-1430000000 {
 			opp-hz = /bits/ 64 <1430000000>;
-		};
-		opp-1482000000 {
-			opp-hz = /bits/ 64 <1482000000>;
-		};
-		opp-1534000000 {
-			opp-hz = /bits/ 64 <1534000000>;
+			opp-microvolt = <950000 950000 1300000>;
 		};
 	};
 
@@ -305,6 +349,35 @@
 		};
 	};
 
+	i2c_4: i2c@138d0000 {
+		compatible = "samsung,s3c2440-i2c";
+		reg = <0x0 0x138d0000 0x0 0x100>;
+		interrupts = <GIC_SPI 453 IRQ_TYPE_LEVEL_HIGH>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&sensor_i2c>;
+		clocks = <&clock 0>;
+		clock-names = "i2c";
+		samsung,i2c-sda-delay = <100>;
+		samsung,i2c-max-bus-freq = <400000>;
+		status = "okay";
+
+		lis2ds12@1d {
+			compatible = "st,lis2ds12";
+			reg = <0x1d>;
+			mount-matrix = "0", "-1", "0",
+				       "1", "0", "0",
+				       "0", "0", "-1";
+		};
+
+		stk3013@48 {
+			compatible = "sensortek,stk3013", "sensortek,stk3310";
+			reg = <0x48>;
+			proximity-near-level = <15>;
+		};
+	};
+
 	speedy@10510000 {
 		compatible = "samsung,exynos-speedy";
 		reg = <0x0 0x10510000 0x0 0x2000>;
@@ -318,6 +391,9 @@
 		s2mpu06mfd@10 {
 			compatible = "samsung,s2mpu06mfd";
 			reg = <0x10>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&if_irq>;
+			s2mpu06,irq-gpio = <&gpa0 5 0>;
 			s2mpu06,wakeup = "enabled";
 			i2c-speedy-address;
 			cache_data = <1>;
@@ -335,6 +411,40 @@
 			init_time,wday = <5>;
 
 			regulators {
+				/*
+				 * BUCK1 feeds CPU/GPU OPP consumers plus the static
+				 * MIF/INT/DISP/CAM/CP domains left at S-Boot levels.
+				 * Keep the floor at the S-Boot 925mV level until bus
+				 * DVFS scales those domains: 750mV does not reach USB
+				 * on this board (see MAINLINE_J2CORE.md §70).
+				 */
+				buck1_reg: BUCK1 {
+					regulator-name = "BUCK1";
+					regulator-min-microvolt = <925000>;
+					regulator-max-microvolt = <1300000>;
+					regulator-ramp-delay = <12000>;
+					regulator-always-on;
+					regulator-boot-on;
+				};
+
+				buck2_reg: BUCK2 {
+					regulator-name = "BUCK2";
+					regulator-min-microvolt = <800000>;
+					regulator-max-microvolt = <2800000>;
+					regulator-ramp-delay = <12000>;
+					regulator-always-on;
+					regulator-boot-on;
+				};
+
+				buck3_reg: BUCK3 {
+					regulator-name = "BUCK3";
+					regulator-min-microvolt = <800000>;
+					regulator-max-microvolt = <2800000>;
+					regulator-ramp-delay = <12000>;
+					regulator-always-on;
+					regulator-boot-on;
+				};
+
 				ldo14_reg: LDO14 {
 					regulator-name = "vemmc";
 					regulator-min-microvolt = <2800000>;
@@ -349,6 +459,14 @@
 					regulator-max-microvolt = <1800000>;
 					regulator-always-on;
 					regulator-boot-on;
+				};
+
+				/* Motor LDO (VDD_MOTOR_3P3), controlled by sec_vib */
+				ldo16_reg: LDO16 {
+					regulator-name = "VDD_MOTOR_3P3";
+					regulator-min-microvolt = <3300000>;
+					regulator-max-microvolt = <3300000>;
+					regulator-ramp-delay = <12000>;
 				};
 
 				ldo19_reg: LDO19 {
@@ -376,6 +494,12 @@
 				};
 			};
 		};
+	};
+
+	sec_vib {
+		compatible = "sec_vib";
+		vdd-supply = <&ldo16_reg>;
+		sec_vib,max_timeout = <10000>;
 	};
 
 	tsp_avdd: regulator-tsp-avdd {
@@ -442,11 +566,23 @@
 			#gpio-cells = <2>;
 		};
 
+		gpc4 {
+			gpio-controller;
+			#gpio-cells = <2>;
+		};
+
 		i2c1_bus: i2c1-bus {
 			samsung,pins = "gpc1-3", "gpc1-2";
 			samsung,pin-function = <2>;
 			samsung,pin-pud = <3>;
 			samsung,pin-drv = <0>;
+		};
+
+		sensor_i2c: sensor-i2c {
+			samsung,pins = "gpc4-3", "gpc4-2";
+			samsung,pin-function = <2>;
+			samsung,pin-pud = <3>;
+			samsung,pin-drv = <2>;
 		};
 	};
 
@@ -487,19 +623,63 @@
 		};
 	};
 
-	/* ALIVE block: volume keys only (no EINT, polled by gpio-keys). */
+	/* ALIVE block: volume keys and the PMIC wakeup interrupt line. */
 	pinctrl_alive: pinctrl@139f0000 {
 		compatible = "samsung,exynos7570-pinctrl";
 		reg = <0x0 0x139f0000 0x0 0x1000>;
 
+		wakeup-interrupt-controller {
+			compatible = "samsung,exynos7-wakeup-eint";
+			interrupt-parent = <&gic>;
+			interrupts = <GIC_SPI 16 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
 		gpa0: gpa0 {
 			gpio-controller;
 			#gpio-cells = <2>;
+
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			interrupt-parent = <&gic>;
+			interrupts = <GIC_SPI 0 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 1 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 2 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 3 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 4 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 5 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 6 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 7 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		gpa1: gpa1 {
+			gpio-controller;
+			#gpio-cells = <2>;
+
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			interrupt-parent = <&gic>;
+			interrupts = <GIC_SPI 8 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 9 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 10 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 11 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 12 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 13 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 14 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 15 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
 		gpa2: gpa2 {
 			gpio-controller;
 			#gpio-cells = <2>;
+
+			interrupt-controller;
+			#interrupt-cells = <2>;
+		};
+
+		if_irq: if-irq {
+			samsung,pins = "gpa0-5";
+			samsung,pin-pud = <3>;
+			samsung,pin-drv = <3>;
 		};
 
 		key_volup_pins: key-volup-pins {
@@ -514,6 +694,20 @@
 			samsung,pin-function = <0>;
 			samsung,pin-pud = <3>;
 			samsung,pin-drv = <0>;
+		};
+
+		cp_gpio_j2corelte: cp-gpio-j2corelte {
+			samsung,pins = "gpa1-7", "gpa2-6", "gpa2-7";
+			samsung,pin-function = <4>;
+			samsung,pin-pud = <0>;
+		};
+
+		ds_det: ds-det {
+			samsung,pins = "gpa1-2";
+			samsung,pin-function = <0>;
+			samsung,pin-pud = <0>;
+			samsung,pin-con-pdn = <3>;
+			samsung,pin-pud-pdn = <0>;
 		};
 	};
 
@@ -605,26 +799,26 @@
 	gpu_opp_table: opp-table-gpu {
 		compatible = "operating-points-v2";
 
-		opp-266000000 {
-			opp-hz = /bits/ 64 <266000000>;
+		/* ECT table_ver=6, group=5 G3D levels (167MHz disabled). */
+		opp-349375000 {
+			opp-hz = /bits/ 64 <349375000>;
+			opp-microvolt = <631250 631250 1300000>;
 		};
-		opp-350000000 {
-			opp-hz = /bits/ 64 <350000000>;
+		opp-414375000 {
+			opp-hz = /bits/ 64 <414375000>;
+			opp-microvolt = <662500 662500 1300000>;
 		};
-		opp-450000000 {
-			opp-hz = /bits/ 64 <450000000>;
+		opp-552500000 {
+			opp-hz = /bits/ 64 <552500000>;
+			opp-microvolt = <681250 681250 1300000>;
 		};
-		opp-550000000 {
-			opp-hz = /bits/ 64 <550000000>;
+		opp-666250000 {
+			opp-hz = /bits/ 64 <666250000>;
+			opp-microvolt = <731250 731250 1300000>;
 		};
-		opp-700000000 {
-			opp-hz = /bits/ 64 <700000000>;
-		};
-		opp-832000000 {
-			opp-hz = /bits/ 64 <832000000>;
-		};
-		opp-1000000000 {
-			opp-hz = /bits/ 64 <1000000000>;
+		opp-828750000 {
+			opp-hz = /bits/ 64 <828750000>;
+			opp-microvolt = <831250 831250 1300000>;
 		};
 	};
 
@@ -637,6 +831,58 @@
 		interrupt-names = "job", "mmu", "gpu";
 		clocks = <&clock 5>;
 		operating-points-v2 = <&gpu_opp_table>;
+		mali-supply = <&buck1_reg>;
+		#cooling-cells = <2>;
+	};
+
+	tmu: tmu@10130000 {
+		compatible = "samsung,exynos7570-tmu";
+		reg = <0x0 0x10130000 0x0 0x200>;
+		interrupts = <GIC_SPI 435 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clock 0>;
+		clock-names = "tmu_apbif";
+		#thermal-sensor-cells = <0>;
+		samsung,default-ptat-cont = <1>;
+	};
+
+	thermal-zones {
+		cpu_gpu_thermal: cpu-gpu-thermal {
+			polling-delay-passive = <250>;
+			polling-delay = <0>;
+			thermal-sensors = <&tmu>;
+
+			trips {
+				cpu_gpu_passive: cpu-gpu-passive {
+					temperature = <85000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				cpu_gpu_hot: cpu-gpu-hot {
+					temperature = <95000>;
+					hysteresis = <5000>;
+					type = "hot";
+				};
+
+				cpu_gpu_critical: cpu-gpu-critical {
+					temperature = <115000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_gpu_passive>;
+					cooling-device =
+						<&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
 	};
 
 	i2c_2: i2c-gpio-bl {
@@ -678,6 +924,262 @@
 				vsync-active = <0>;
 				de-active = <1>;
 				pixelclk-active = <0>;
+			};
+		};
+	};
+
+	mcu_ipc: mcu_ipc@10500000 {
+		compatible = "samsung,exynos-shd-ipc-mailbox";
+		reg = <0x0 0x10500000 0x0 0x180>;
+		mcu,name = "mcu_ipc_cp";
+		mcu,id = <0>;
+		interrupts = <GIC_SPI 369 IRQ_TYPE_LEVEL_HIGH>;
+		mcu,irq_affinity_mask = <0x3>;
+	};
+
+	shmem: shmem@90000000 {
+		compatible = "samsung,exynos-shm_ipc";
+		shmem,ipc_offset = <0x4b00000>;
+		shmem,ipc_size = <0x100000>;
+	};
+
+	mif_pdata: mif_pdata {
+		compatible = "sec_modem,modem_pdata";
+		status = "okay";
+		interrupts = <GIC_SPI 18 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 479 IRQ_TYPE_LEVEL_HIGH>;
+		mif,name = "ss305ap";
+		mif,modem_net = <0>;
+		mif,modem_type = <10>;
+		mif,use_handover = <0>;
+		mif,ipc_version = <50>;
+		mif,link_types = <0x200>;
+		mif,link_name = "shmem";
+		mif,link_attrs = <0x7c8>;
+		mif,num_iodevs = <19>;
+		mbx_ap2cp_msg = <0>;
+		mbx_cp2ap_msg = <1>;
+		mbx_ap2cp_united_status = <2>;
+		mbx_cp2ap_united_status = <3>;
+		mif,int_ap2cp_msg = <0>;
+		mif,int_ap2cp_status = <2>;
+		mif,int_ap2cp_active = <3>;
+		mif,irq_cp2ap_msg = <0>;
+		mif,irq_cp2ap_status = <2>;
+		mif,irq_cp2ap_active = <3>;
+		mif,irq_cp2ap_wake_lock = <8>;
+		mbx_cp2ap_dvfsreq = <4>;
+		mbx_cp2ap_dvfsreq_mif = <6>;
+		mif,irq_cp2ap_perf_req_mif = <6>;
+		mbx_ap2cp_cp_voltage_700 = <5>;
+		mbx_ap2cp_cp_voltage_830 = <7>;
+		sbi_evs_mode_mask = <1>;
+		sbi_evs_mode_pos = <7>;
+		sbi_lte_active_mask = <1>;
+		sbi_lte_active_pos = <5>;
+		sbi_cp_status_mask = <0xf>;
+		sbi_cp_status_pos = <1>;
+		sbi_pda_active_mask = <1>;
+		sbi_pda_active_pos = <5>;
+		sbi_ap_status_mask = <0xf>;
+		sbi_ap_status_pos = <1>;
+		sbi_ds_det_mask = <3>;
+		sbi_ds_det_pos = <14>;
+		sbi_sys_rev_mask = <0xff>;
+		sbi_sys_rev_pos = <6>;
+		sbi_cp_cpu_freq_asv_mask = <7>;
+		sbi_cp_cpu_freq_asv_pos = <19>;
+		reg = <0x0 0x10000 0x0 0x1000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cp_gpio_j2corelte &ds_det>;
+		mif,gpio_ds_det = <&gpa1 2 0>;
+
+		iodevs {
+			io_device_0 {
+				iod,name = "umts_ipc0";
+				iod,id = <0xeb>;
+				iod,format = <0>;
+				iod,io_type = <0>;
+				iod,links = <0x200>;
+				iod,attrs = <0x02>;
+				iod,app = "RIL";
+			};
+
+			io_device_1 {
+				iod,name = "umts_ipc1";
+				iod,id = <0xec>;
+				iod,format = <0>;
+				iod,io_type = <0>;
+				iod,links = <0x200>;
+				iod,attrs = <0x02>;
+				iod,app = "RIL";
+			};
+
+			io_device_2 {
+				iod,name = "umts_rfs0";
+				iod,id = <0xf5>;
+				iod,format = <2>;
+				iod,io_type = <0>;
+				iod,links = <0x200>;
+				iod,attrs = <0x02>;
+				iod,app = "RFS";
+			};
+
+			io_device_3 {
+				iod,name = "umts_csd";
+				iod,id = <1>;
+				iod,format = <1>;
+				iod,io_type = <0>;
+				iod,links = <0x200>;
+				iod,attrs = <0x02>;
+				iod,app = "CSVT";
+			};
+
+			io_device_4 {
+				iod,name = "umts_router";
+				iod,id = <0x19>;
+				iod,format = <1>;
+				iod,io_type = <0>;
+				iod,links = <0x200>;
+				iod,attrs = <0x02>;
+				iod,app = "Data Router";
+				iod,max_tx_size = <0x800>;
+			};
+
+			io_device_5 {
+				iod,name = "umts_dm0";
+				iod,id = <0x1c>;
+				iod,format = <1>;
+				iod,io_type = <0>;
+				iod,links = <0x200>;
+				iod,attrs = <0x02>;
+				iod,app = "DIAG";
+			};
+
+			io_device_6 {
+				iod,name = "rmnet0";
+				iod,id = <0x0a>;
+				iod,format = <1>;
+				iod,io_type = <1>;
+				iod,links = <0x200>;
+				iod,attrs = <0x02>;
+				iod,app = "NET";
+			};
+
+			io_device_7 {
+				iod,name = "rmnet1";
+				iod,id = <0x0b>;
+				iod,format = <1>;
+				iod,io_type = <1>;
+				iod,links = <0x200>;
+				iod,attrs = <0x02>;
+				iod,app = "NET";
+			};
+
+			io_device_8 {
+				iod,name = "rmnet2";
+				iod,id = <0x0c>;
+				iod,format = <1>;
+				iod,io_type = <1>;
+				iod,links = <0x200>;
+				iod,attrs = <0x02>;
+				iod,app = "NET";
+			};
+
+			io_device_9 {
+				iod,name = "rmnet3";
+				iod,id = <0x0d>;
+				iod,format = <1>;
+				iod,io_type = <1>;
+				iod,links = <0x200>;
+				iod,attrs = <0x02>;
+				iod,app = "NET";
+			};
+
+			io_device_10 {
+				iod,name = "rmnet4";
+				iod,id = <0x0e>;
+				iod,format = <1>;
+				iod,io_type = <1>;
+				iod,links = <0x200>;
+				iod,attrs = <0x02>;
+			};
+
+			io_device_11 {
+				iod,name = "rmnet5";
+				iod,id = <0x0f>;
+				iod,format = <1>;
+				iod,io_type = <1>;
+				iod,links = <0x200>;
+				iod,attrs = <0x02>;
+			};
+
+			io_device_12 {
+				iod,name = "rmnet6";
+				iod,id = <0x10>;
+				iod,format = <1>;
+				iod,io_type = <1>;
+				iod,links = <0x200>;
+				iod,attrs = <0x02>;
+			};
+
+			io_device_13 {
+				iod,name = "rmnet7";
+				iod,id = <0x11>;
+				iod,format = <1>;
+				iod,io_type = <1>;
+				iod,links = <0x200>;
+				iod,attrs = <0x02>;
+			};
+
+			io_device_14 {
+				iod,name = "multipdp";
+				iod,id = <0>;
+				iod,format = <3>;
+				iod,io_type = <2>;
+				iod,links = <0x200>;
+				iod,attrs = <0x02>;
+				iod,app = "RIL";
+			};
+
+			io_device_15 {
+				iod,name = "umts_boot0";
+				iod,id = <0xd7>;
+				iod,format = <4>;
+				iod,io_type = <0>;
+				iod,links = <0x200>;
+				iod,attrs = <0x02>;
+				iod,app = "CBD";
+			};
+
+			io_device_16 {
+				iod,name = "umts_ramdump0";
+				iod,id = <0xe1>;
+				iod,format = <5>;
+				iod,io_type = <0>;
+				iod,links = <0x200>;
+				iod,attrs = <0x202>;
+				iod,app = "CBD";
+			};
+
+			io_device_17 {
+				iod,name = "smd4";
+				iod,id = <0x21>;
+				iod,format = <1>;
+				iod,io_type = <0>;
+				iod,links = <0x200>;
+				iod,attrs = <0x802>;
+				iod,option_region = "kor_skt";
+			};
+
+			io_device_18 {
+				iod,name = "umts_ciq0";
+				iod,id = <0x1a>;
+				iod,format = <1>;
+				iod,io_type = <0>;
+				iod,links = <0x200>;
+				iod,attrs = <0x802>;
+				iod,option_region = "usa_att";
 			};
 		};
 	};
